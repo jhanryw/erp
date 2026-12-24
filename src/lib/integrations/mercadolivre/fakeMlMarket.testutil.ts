@@ -76,6 +76,15 @@ export class FakeMlMarket extends FakeMlApi {
     { id: 'FILTRABLE_SIZE', name: 'Tamanho padrão', value_type: 'list', tags: ['hidden', 'required'], values: [{ id: '9001', name: 'P' }, { id: '9002', name: 'M' }, { id: '9003', name: 'G' }, { id: '9004', name: 'GG' }] },
   ]
   itemCounter = 0
+  /** Liga o agrupamento: mesma categoria + mesmo family_name → mesma família. Desligado, cada item tem a sua. */
+  groupByFamilyName = false
+  private families = new Map<string, number>()
+  private familyIdFor(payload: Record<string, unknown>, n: number): number {
+    if (!this.groupByFamilyName) return 9000 + n
+    const key = `${String(payload.category_id)}|${String(payload.family_name).trim().toLowerCase()}`
+    if (!this.families.has(key)) this.families.set(key, 8000 + this.families.size + 1)
+    return this.families.get(key)!
+  }
   categoryAttributes: Array<Record<string, unknown>> = [
     { id: 'BRAND', name: 'Marca', value_type: 'string', tags: { required: true } },
     { id: 'MODEL', name: 'Modelo', value_type: 'string', tags: { required: true } },
@@ -259,7 +268,7 @@ export class FakeMlMarket extends FakeMlApi {
         id, seller_id: this.me.id, category_id: String(payload.category_id), price: Number(payload.price), currency_id: String(payload.currency_id),
         available_quantity: qty, status: qty > 0 ? 'active' : 'paused', sub_status: qty > 0 ? [] : ['out_of_stock'],
         title: String(payload.title ?? `${payload.family_name} gerado`), family_name: (payload.family_name as string) ?? null,
-        user_product_id: this.userProductsSeller ? `MLBU${7000 + n}` : null, family_id: this.userProductsSeller ? 9000 + n : null,
+        user_product_id: this.userProductsSeller ? `MLBU${7000 + n}` : null, family_id: this.userProductsSeller ? this.familyIdFor(payload, n) : null,
         attributes: (payload.attributes as FakeItem['attributes']) ?? [], pictures, permalink: `https://produto.mercadolivre.com.br/${id}`, description: null, listing_type_id: (payload.listing_type_id as string) ?? null,
       }
       this.items.set(id, item)

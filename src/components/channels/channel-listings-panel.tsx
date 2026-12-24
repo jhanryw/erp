@@ -447,7 +447,7 @@ function OfferBlock({ offer: l, busy, canRepublish, onAction, onRepublish, onCha
 
 // ─── Fluxo de publicação ─────────────────────────────────────────────────────
 
-function AttributeInput({ def, value, onChange }: {
+export function AttributeInput({ def, value, onChange }: {
   def: AttributeDefinition
   value: ChannelAttributeValue | undefined
   onChange: (v: ChannelAttributeValue) => void
@@ -887,7 +887,7 @@ function ChartCellInput({ def, value, onChange }: {
  * colunas das linhas vêm da ficha técnica da tabela do domínio. Linhas
  * iniciais = tamanhos das variações selecionadas (P, M, G, GG…).
  */
-function CreateSizeChartForm({ domainId, productName, commonValues, sizes, onCancel, onCreated }: {
+export function CreateSizeChartForm({ domainId, productName, commonValues, sizes, onCancel, onCreated }: {
   domainId: string
   productName: string
   commonValues: ChannelAttributeValue[]

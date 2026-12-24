@@ -1,0 +1,379 @@
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest'
+import {
+  deleteListingGroup, getListingGroup, publishListingGroup, saveListingGroup, verifyListingGroup,
+  type GroupItemRow, type GroupRow, type GroupsRepo, type ListingGroupsDeps, type NewGroupItem,
+} from './listingGroups.service'
+import { ListingError, syncListing, type AvailabilityInfo, type ChannelContext, type ProductSource } from './listings.service'
+import { MemoryRepo } from './memoryListingsRepo.testutil'
+import { createMercadoLivreAdapter } from '@/lib/integrations/mercadolivre/adapter'
+import { setMercadoLivreLogSink } from '@/lib/integrations/mercadolivre/log'
+import { FakeMlDb, TEST_CONFIG, setTestCipherEnv } from '@/lib/integrations/mercadolivre/fakeMercadoLivre.testutil'
+import { FakeMlMarket } from '@/lib/integrations/mercadolivre/fakeMlMarket.testutil'
+import { normalizeAttribute } from '@/lib/integrations/mercadolivre/catalog'
+import { emptyConfig, type GroupCandidate, type GroupConfig, type GroupModality, type GroupPhoto } from '@/lib/channels/grouping'
+
+beforeAll(() => setTestCipherEnv())
+
+const COMPANY = 10
+const USER = '00000000-0000-0000-0000-000000000001'
+const session = { companyId: COMPANY, userId: USER }
+const COLORS = ['Azul Claro', 'Bege', 'Branco', 'Marrom', 'Preto', 'Rosê']
+const SIZES = [{ id: 1, name: 'P/M' }, { id: 2, name: 'G/GG' }]
+const url = (n: string) => `https://x.supabase.co/storage/v1/object/public/media-public/${n}.jpg`
+
+class MemoryGroups implements GroupsRepo {
+  groups: GroupRow[] = []
+  rows: GroupItemRow[] = []
+  private nextGroup = 1
+  private nextItem = 1
+  async create(row: Omit<GroupRow, 'id'>) { const g = { ...row, id: this.nextGroup++ }; this.groups.push(g); return g }
+  async get(companyId: number, id: number) { return this.groups.find((g) => g.id === id && g.company_id === companyId) ?? null }
+  async list(companyId: number, familyId: number) { return this.groups.filter((g) => g.company_id === companyId && g.family_id === familyId) }
+  async update(companyId: number, id: number, patch: Partial<GroupRow>) { Object.assign((await this.get(companyId, id))!, patch) }
+  async remove(_c: number, id: number) { this.groups = this.groups.filter((g) => g.id !== id); this.rows = this.rows.filter((r) => r.group_id !== id) }
+  async items(companyId: number, groupId: number) { return this.rows.filter((r) => r.company_id === companyId && r.group_id === groupId) }
+  async addItems(companyId: number, groupId: number, items: NewGroupItem[]) {
+    for (const i of items) this.rows.push({ ...i, id: this.nextItem++, group_id: groupId, company_id: companyId, channel_listing_id: null, last_error: null, last_attempt_at: null })
+  }
+  async removeItems(_c: number, ids: number[]) { this.rows = this.rows.filter((r) => !ids.includes(r.id)) }
+  async patchItem(_c: number, id: number, patch: Partial<GroupItemRow>) { Object.assign(this.rows.find((r) => r.id === id)!, patch) }
+}
+
+let db: FakeMlDb
+let api: FakeMlMarket
+let listings: MemoryRepo
+let groups: MemoryGroups
+let integrationId: number
+let candidates: GroupCandidate[]
+let products: ProductSource[]
+let photos: GroupPhoto[]
+let stock: Map<number, AvailabilityInfo>
+let model: 'user_products' | 'legacy'
+let testAccount: boolean
+
+/** Cadastra um produto (1 cor/composição) com uma variação por tamanho. */
+function addProduct(productId: number, modality: GroupModality, pieces: number, optionKey: string, label: string, color: string | null, name = `Kit ${pieces} ${label}`) {
+  products.push({
+    id: productId, name, base_price: pieces * 20, active: true, brand: 'Santtorini', model: 'Invisible Low', is_kit: pieces > 1, kitPieces: pieces > 1 ? pieces : null,
+    variations: SIZES.map((s) => ({ id: productId * 10 + s.id, sku: `SKU-${productId}-${s.id}`, price_override: null, active: true, color, size: s.name })),
+  })
+  for (const s of SIZES) {
+    const variationId = productId * 10 + s.id
+    candidates.push({
+      productId, productName: name, variationId, sku: `SKU-${productId}-${s.id}`, modality, pieces, optionKey, optionLabel: label,
+      colorId: null, color, sizeId: s.id, size: s.name, available: 5, active: true,
+    })
+    stock.set(variationId, { sellable_quantity: 5, manual_enabled: true })
+  }
+  photos.push({ publicId: `p${productId}`, url: url(`p${productId}`), kind: pieces > 1 ? 'kit' : 'unit', productId, variationId: null, optionKey, label })
+}
+
+beforeEach(() => {
+  db = new FakeMlDb()
+  api = new FakeMlMarket()
+  api.groupByFamilyName = true
+  const pair = api.issue()
+  integrationId = db.seedConnected(COMPANY, String(api.me.id), { access: pair.access_token, refresh: pair.refresh_token, expiresAt: new Date(Date.now() + 3600_000) })
+  listings = new MemoryRepo()
+  groups = new MemoryGroups()
+  candidates = []; products = []; photos = []; stock = new Map()
+  model = 'user_products'
+  testAccount = true
+  COLORS.forEach((color, i) => addProduct(100 + i, 'single_color', 3, `c${i}`, color, color))
+  COLORS.slice(0, 3).forEach((color, i) => addProduct(200 + i, 'unit', 1, `c${i}`, color, color, `Calcinha ${color}`))
+  addProduct(300, 'fixed', 3, 'kit300', 'Kit Preto+Bege+Branco', 'Preto')
+  addProduct(400, 'mixed', 3, 'kit400', 'Kit 3 Sortido', null)
+  setMercadoLivreLogSink(() => {})
+})
+afterEach(() => setMercadoLivreLogSink(null))
+
+const ctx = (): ChannelContext => ({
+  provider: 'mercadolivre', integrationId, companyId: COMPANY, sellerId: String(api.me.id), siteId: 'MLB', currencyId: 'BRL',
+  model, accountLabel: 'LOJA_TESTE', isTestAccount: testAccount,
+})
+
+function deps(): ListingGroupsDeps {
+  return {
+    repo: listings,
+    groups,
+    source: {
+      loadProduct: async (_c, id) => products.find((p) => p.id === id) ?? null,
+      loadPictures: async () => [],
+    },
+    availability: async (_c, ids) => new Map(ids.filter((id) => stock.has(id)).map((id) => [id, stock.get(id)!])),
+    resolveChannel: async () => ctx(),
+    adapterFor: (c) => createMercadoLivreAdapter({
+      integrationId: c.integrationId, companyId: c.companyId, sellerId: c.sellerId, model: 'user_products',
+      deps: { config: TEST_CONFIG, store: db.store(), fetchImpl: api.fetch, sleep: async () => {} },
+    }),
+    loadFamily: async (_c, familyId) => ({ id: familyId, name: 'Invisible Low', candidates }),
+    loadPhotos: async () => photos,
+    loadCategory: async () => ({
+      maxTitleLength: 60,
+      attributes: [
+        ...api.categoryAttributes,
+        ...(api.requireSizeGrid
+          ? [{ id: 'SIZE_GRID_ID', value_type: 'grid_id', tags: { required: true } }, { id: 'SIZE_GRID_ROW_ID', value_type: 'grid_row_id', tags: { required: true } }]
+          : []),
+      ].map(normalizeAttribute),
+    }),
+    conditionalRequired: async () => [],
+  }
+}
+
+const config = (over: Partial<GroupConfig> = {}): GroupConfig => ({
+  ...emptyConfig(),
+  option_keys: COLORS.map((_, i) => `c${i}`),
+  size_ids: [1, 2],
+  category_id: 'MLB1234',
+  family_name: 'Kit 3 Calcinhas Invisible Low Sem Costura',
+  common_attributes: [{ id: 'BRAND', value_name: 'Santtorini' }, { id: 'MODEL', value_name: 'Invisible Low' }],
+  ...over,
+})
+
+const save = (cfg: GroupConfig, over: Partial<{ modality: GroupModality; pieces: number; mode: 'grouped' | 'by_option' }> = {}, id: number | null = null) =>
+  saveListingGroup(session, { familyId: 7, name: 'Oferta', modality: 'single_color', pieces: 3, mode: 'grouped', config: cfg, ...over }, id, deps())
+const view = (id: number) => getListingGroup(COMPANY, id, deps())
+const publish = (id: number, itemIds?: number[]) => publishListingGroup(session, id, { itemIds }, deps())
+const posts = () => api.calls.filter((c) => c.method === 'POST' && new URL(c.url).pathname === '/items')
+
+describe('cenário Invisible Low — kit 3, seis cores × P/M e G/GG', () => {
+  it('pré-visualiza 12 combinações sem publicar nada', async () => {
+    const v = await view(await save(config()))
+    expect(v.items).toHaveLength(12)
+    expect(v.errors).toEqual([])
+    expect(v.items.flatMap((i) => i.blockers)).toEqual([])
+    expect(v.missing).toEqual([])
+    expect(posts()).toHaveLength(0)
+    expect(v.items.every((i) => i.pictures.length === 1 && i.pictures[0].kind === 'kit')).toBe(true)
+  })
+
+  it('agrupado: 12 itens, mesmo nome, cor e tamanho próprios, uma família confirmada', async () => {
+    const id = await save(config({ price: 59.9 }))
+    const { results, stopped } = await publish(id)
+    expect(stopped).toBe(false)
+    expect(results.filter((r) => r.status === 'published')).toHaveLength(12)
+    const items = [...api.items.values()]
+    expect(new Set(items.map((i) => i.family_name))).toEqual(new Set(['Kit 3 Calcinhas Invisible Low Sem Costura']))
+    const combos = items.map((i) => `${i.attributes.find((a) => a.id === 'COLOR')?.value_name}|${i.attributes.find((a) => a.id === 'SIZE')?.value_name}`)
+    expect(new Set(combos).size).toBe(12)
+    expect(items.every((i) => i.price === 59.9 && i.available_quantity === 5)).toBe(true)
+    const v = await view(id)
+    expect(v.partitions).toEqual([expect.objectContaining({ state: 'confirmed', published: 12, total: 12 })])
+    // cada anúncio aponta para a variação do kit certo (é por ela que o pedido baixa o estoque)
+    for (const item of v.items) {
+      const row = listings.rows.find((r) => r.external_listing_id === item.externalListingId)!
+      expect(row.product_variation_id).toBe(item.variationId)
+      expect(api.item(item.externalListingId!)!.attributes).toContainEqual({ id: 'SELLER_SKU', value_name: item.sku })
+    }
+    // o preço do ERP não muda
+    expect(products[0].base_price).toBe(60)
+  })
+
+  it('separado por cor: um agrupamento por cor, cada um com os dois tamanhos', async () => {
+    const id = await save(config(), { mode: 'by_option' })
+    await publish(id)
+    const v = await view(id)
+    expect(v.partitions).toHaveLength(6)
+    expect(v.partitions.every((p) => p.state === 'confirmed' && p.total === 2)).toBe(true)
+    expect(new Set(v.partitions.flatMap((p) => p.externalGroupIds)).size).toBe(6)
+    expect(v.partitions[0].familyName).toBe('Kit 3 Calcinhas Invisible Low Sem Costura Azul Claro')
+    expect(v.warnings).toEqual([])
+  })
+
+  it('cores personalizadas: só as escolhidas', async () => {
+    const id = await save(config({ option_keys: ['c4', 'c2', 'c1'] }))
+    await publish(id)
+    expect(posts()).toHaveLength(6)
+    expect((await view(id)).items.map((i) => i.optionLabel).filter((v, i, a) => a.indexOf(v) === i)).toEqual(['Preto', 'Branco', 'Bege'])
+  })
+
+  it('unidade, fixo e sortido publicam nas próprias modalidades', async () => {
+    const unit = await save(config({ option_keys: ['c0', 'c1', 'c2'], family_name: 'Calcinha Invisible Low' }), { modality: 'unit', pieces: 1 })
+    const fixed = await save(config({ option_keys: ['kit300'], family_name: 'Kit 3 Fixo Invisible' }), { modality: 'fixed' })
+    const sorted = await save(config({ option_keys: ['kit400'], family_name: 'Kit 3 Sortido Invisible' }), { modality: 'mixed' })
+    await publish(unit); await publish(fixed); await publish(sorted)
+    expect(posts()).toHaveLength(6 + 2 + 2)
+    const sortedItems = [...api.items.values()].filter((i) => i.family_name === 'Kit 3 Sortido Invisible')
+    expect(sortedItems.some((i) => i.attributes.some((a) => a.id === 'COLOR'))).toBe(false)
+  })
+
+  it('sortido nunca promete cor, nem no nome nem no atributo', async () => {
+    const id = await save(config({
+      option_keys: ['kit400'], family_name: 'Kit 3 Preto Sortido',
+      option_attributes: { kit400: [{ id: 'COLOR', value_name: 'Preto' }] },
+    }), { modality: 'mixed' })
+    const v = await view(id)
+    expect(v.errors.join(' ')).toContain('não pode prometer a cor')
+    expect(v.items[0].blockers.join(' ')).toContain('não pode informar uma cor')
+    await expect(publish(id)).rejects.toThrow(ListingError)
+    expect(posts()).toHaveLength(0)
+  })
+})
+
+describe('proteções antes de publicar', () => {
+  it('cor ou tamanho no nome agrupado bloqueia tudo', async () => {
+    const id = await save(config({ family_name: 'Kit 3 Preto P/M' }))
+    await expect(publish(id)).rejects.toThrow(/cor "Preto"|tamanho "P\/M"/)
+    expect(posts()).toHaveLength(0)
+  })
+
+  it('conta legada e conta real bloqueada não publicam', async () => {
+    const id = await save(config())
+    model = 'legacy'
+    await expect(publish(id)).rejects.toThrow(/legado/)
+    model = 'user_products'
+    testAccount = false
+    await expect(publish(id)).rejects.toThrow(/REAL/)
+    expect(posts()).toHaveLength(0)
+  })
+
+  it('teto vale já na criação e o fan-out continua respeitando', async () => {
+    const id = await save(config({ max_quantity: 2 }))
+    await publish(id)
+    expect([...api.items.values()].every((i) => i.available_quantity === 2)).toBe(true)
+    expect(listings.rows.every((r) => r.max_quantity === 2)).toBe(true)
+    const row = listings.rows[0]
+    stock.set(row.product_variation_id, { sellable_quantity: 1, manual_enabled: true })
+    await syncListing(COMPANY, row.id, deps())
+    expect(api.item(row.external_listing_id!)!.available_quantity).toBe(1)
+  })
+
+  it('sem estoque, sem foto ou foto de unidade como principal ficam bloqueados; o resto publica', async () => {
+    stock.set(1001, { sellable_quantity: 0, manual_enabled: true })
+    photos = photos.filter((p) => p.productId !== 101)
+    const unitPhoto = photos.find((p) => p.productId === 200)!
+    const id = await save(config({ option_keys: ['c0', 'c1', 'c2'], option_pictures: { c2: [unitPhoto.publicId] } }))
+    const before = await view(id)
+    expect(before.items.filter((i) => i.blockers.length)).toHaveLength(5)
+    const { results } = await publish(id)
+    expect(results.filter((r) => r.status === 'published')).toHaveLength(1)
+    const after = await view(id)
+    expect(after.partitions[0].state).toBe('partial')
+    expect(after.items.filter((i) => i.state === 'failed')).toHaveLength(5)
+
+    // corrigindo e confirmando o uso, completa sem recriar o que já existe
+    stock.set(1001, { sellable_quantity: 3, manual_enabled: true })
+    photos.push({ publicId: 'p101', url: url('p101'), kind: 'kit', productId: 101, variationId: null, optionKey: 'c1', label: 'Bege' })
+    await save(config({ option_keys: ['c0', 'c1', 'c2'], option_pictures: { c2: [unitPhoto.publicId] }, allow_unit_main_photo: true }), {}, id)
+    await publish(id)
+    expect(posts()).toHaveLength(6)
+    expect((await view(id)).partitions[0].state).toBe('confirmed')
+  })
+
+  it('foto escolhida é reutilizada em todas as combinações, sem duplicar mídia', async () => {
+    const id = await save(config({ option_keys: ['c0', 'c1'], common_pictures: ['p105'] }))
+    await publish(id)
+    expect([...api.items.values()].every((i) => i.pictures.length === 1 && i.pictures[0].source === url('p105'))).toBe(true)
+  })
+
+  it('categoria com tabela de medidas: exige tabela e linha por tamanho antes de publicar', async () => {
+    api.requireSizeGrid = true
+    const without = await save(config({ option_keys: ['c0'] }))
+    expect((await view(without)).items[0].blockers.join(' ')).toContain('SIZE_GRID_ID, SIZE_GRID_ROW_ID')
+    await publish(without)
+    expect(posts()).toHaveLength(0)
+    await save(config({
+      option_keys: ['c0'],
+      common_attributes: [...config().common_attributes, { id: 'SIZE_GRID_ID', value_name: '5001' }],
+      size_attributes: {
+        '1': [{ id: 'SIZE', value_name: 'M' }, { id: 'SIZE_GRID_ROW_ID', value_name: '5001:2' }],
+        '2': [{ id: 'SIZE', value_name: 'G' }, { id: 'SIZE_GRID_ROW_ID', value_name: '5001:3' }],
+      },
+    }), {}, without)
+    const { results } = await publish(without)
+    expect(results.map((r) => r.status)).toEqual(['published', 'published'])
+    const rows = [...api.items.values()].map((i) => i.attributes.find((a) => a.id === 'SIZE_GRID_ROW_ID')?.value_name)
+    expect(rows.sort()).toEqual(['5001:2', '5001:3'])
+  })
+
+  it('atributo obrigatório ausente e anúncio duplicado são apontados na pré-visualização', async () => {
+    const first = await save(config({ option_keys: ['c0'] }))
+    await publish(first)
+    const other = await save(config({ option_keys: ['c0'], offer_key: 'outra', common_attributes: [] , family_name: 'Outra Oferta' }))
+    products.find((p) => p.id === 100)!.brand = null
+    const blockers = (await view(other)).items[0].blockers.join(' ')
+    expect(blockers).toContain('duplicado')
+    expect(blockers).toContain('BRAND')
+  })
+})
+
+describe('falha parcial, retentativa e conferência', () => {
+  /** Falha o n-ésimo anúncio (uma vez). O `match` é consultado mais de uma vez por requisição: não conta chamadas. */
+  const failOnPost = (n: number, status: number) => {
+    let fired = false
+    api.overrides.push({
+      match: (method, u) => !fired && method === 'POST' && u.pathname === '/items' && api.items.size === n - 1,
+      response: () => {
+        fired = true
+        return new Response(JSON.stringify({ message: status === 400 ? 'recusado' : 'instável', error: 'x', status }), { status })
+      },
+    })
+  }
+
+  it('recusa definitiva deixa só aquela combinação pendente; repetir não duplica', async () => {
+    failOnPost(3, 400)
+    const id = await save(config())
+    const first = await publish(id)
+    expect(first.results.filter((r) => r.status === 'published')).toHaveLength(11)
+    expect((await view(id)).items.filter((i) => i.state === 'failed')).toHaveLength(1)
+    const second = await publish(id)
+    expect(second.results).toHaveLength(1)
+    expect(second.results[0].status).toBe('published')
+    expect(api.items.size).toBe(12)
+    expect(listings.rows).toHaveLength(12)
+  })
+
+  it('resposta perdida (5xx): reconcilia por SKU antes de reenviar', async () => {
+    failOnPost(1, 500)
+    const id = await save(config({ option_keys: ['c0'], size_ids: [1] }))
+    await publish(id)
+    expect((await view(id)).items[0].state).toBe('failed')
+    await publish(id)
+    const searches = api.calls.filter((c) => new URL(c.url).pathname.endsWith('/items/search'))
+    expect(searches.length).toBeGreaterThan(0)
+    expect(api.items.size).toBe(1)
+  })
+
+  it('anúncio criado e resposta perdida: a retentativa vincula o existente, sem segundo POST', async () => {
+    const real = api.fetch
+    let lost = false
+    api.fetch = async (input, init) => {
+      const res = await real(input, init)
+      if (!lost && init?.method === 'POST' && new URL(input).pathname === '/items') {
+        lost = true
+        return new Response('{"message":"timeout"}', { status: 504 })
+      }
+      return res
+    }
+    const id = await save(config({ option_keys: ['c0'], size_ids: [1] }))
+    await publish(id)
+    expect(api.items.size).toBe(1)
+    const retry = await publish(id)
+    expect(retry.results[0].status).toBe('reconciled')
+    expect(posts()).toHaveLength(1)
+    expect((await view(id)).items[0].state).toBe('published')
+  })
+
+  it('canal não agrupa: acusa divergência, não declara sucesso e não exclui nada', async () => {
+    api.groupByFamilyName = false
+    const id = await save(config({ option_keys: ['c0'] }))
+    await publish(id)
+    const v = await verifyListingGroup(COMPANY, id, deps())
+    expect(v.partitions[0].state).toBe('divergent')
+    expect(v.errors.join(' ')).toContain('NÃO agrupou')
+    expect(api.calls.some((c) => c.method === 'DELETE')).toBe(false)
+  })
+
+  it('depois de publicar, não muda nome/tipo/composição nem exclui o agrupamento', async () => {
+    const id = await save(config({ option_keys: ['c0', 'c1'] }))
+    const ids = (await view(id)).items.map((i) => i.id)
+    await publish(id, ids.slice(0, 2))
+    await expect(save(config({ option_keys: ['c0', 'c1'], listing_type_id: 'gold_pro' }), {}, id)).rejects.toThrow(/não mudam/)
+    await expect(save(config({ option_keys: ['c1'] }), {}, id)).rejects.toThrow(/não podem sair/)
+    await expect(deleteListingGroup(COMPANY, id, deps())).rejects.toThrow(/publicados/)
+    await save(config({ option_keys: ['c0', 'c1'], family_name: 'Nome Novo' }), {}, id)
+    const v = await view(id)
+    expect(v.items.filter((i) => i.state === 'pending').every((i) => i.blockers.join(' ').includes('mesmo nome'))).toBe(true)
+  })
+})

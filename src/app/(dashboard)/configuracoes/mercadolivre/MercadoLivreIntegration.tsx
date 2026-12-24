@@ -147,6 +147,13 @@ export function MercadoLivreIntegration({ initial, loadError, flash, reason }: P
             <p className="text-sm text-error">Último erro: {connection.last_error}</p>
           )}
 
+          {state !== 'needs_reauth' && (
+            <p className="text-sm text-text-secondary">
+              Para anunciar várias cores e tamanhos de uma vez, abra a{' '}
+              <Link href="/produtos/familias" className="text-brand hover:underline">família de produtos</Link> e use “Criar anúncios agrupados”.
+            </p>
+          )}
+
           <div className="flex flex-wrap gap-2">
             {state === 'needs_reauth' ? (
               <a href="/api/integrations/mercadolivre/connect"><Button><PlugZap className="h-4 w-4" /> Reautorizar</Button></a>

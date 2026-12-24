@@ -101,6 +101,8 @@ export function createMercadoLivreAdapter(ctx: MercadoLivreAdapterContext): Chan
 
     fetchListing,
 
+    resolveGroupId: (externalProductId) => familyIdOf(externalProductId),
+
     async fetchListings(externalListingIds) {
       const out: ChannelFetchResult[] = []
       const ids = [...new Set(externalListingIds)]

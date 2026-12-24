@@ -29,7 +29,7 @@ export interface FamilyKit {
   maxPerColor: number
   safetyStock: number
   excludedColorIds: number[]
-  variations: Array<{ id: number; sku: string; sizeId: number | null; size: string | null; available: number }>
+  variations: Array<{ id: number; sku: string; sizeId: number | null; size: string | null; colorId: number | null; color: string | null; active: boolean; available: number }>
 }
 
 export interface FamilyCatalog {
@@ -125,7 +125,12 @@ export async function loadFamilyCatalog(companyId: number, familyId: number): Pr
     safetyStock: s.safety_stock, excludedColorIds: s.excluded_color_ids ?? [],
     variations: variations.filter((v) => v.product_id === s.product_id).map((v) => {
       const size = attr(v, 'tamanho')
-      return { id: v.id, sku: v.sku_variation, sizeId: size?.variation_value_id ?? null, size: size?.variation_values?.value ?? null, available: stockOf(v.id) }
+      const color = attr(v, 'cor')
+      return {
+        id: v.id, sku: v.sku_variation, active: v.active, available: stockOf(v.id),
+        sizeId: size?.variation_value_id ?? null, size: size?.variation_values?.value ?? null,
+        colorId: color?.variation_value_id ?? null, color: color?.variation_values?.value ?? null,
+      }
     }),
   })).sort((a, b) => a.pieces - b.pieces || a.name.localeCompare(b.name, 'pt-BR'))
 

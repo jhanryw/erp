@@ -1,0 +1,219 @@
+/**
+ * Agrupamento comercial — regras PURAS (sem banco, sem canal).
+ *
+ * "Opção" é o que o comprador escolhe além do tamanho:
+ *   unit / single_color → a cor;  fixed / mixed → o kit (composição).
+ */
+
+export type GroupModality = 'unit' | 'single_color' | 'fixed' | 'mixed'
+/** grouped = uma oferta com todas as opções e tamanhos; by_option = uma por cor/composição. */
+export type GroupMode = 'grouped' | 'by_option'
+
+export interface GroupCandidate {
+  productId: number
+  productName: string
+  variationId: number
+  sku: string
+  modality: GroupModality
+  pieces: number
+  optionKey: string
+  optionLabel: string
+  colorId: number | null
+  color: string | null
+  sizeId: number | null
+  size: string | null
+  available: number
+  active: boolean
+}
+
+export interface GroupAttribute {
+  id: string
+  value_id?: string | null
+  value_name?: string | null
+}
+
+export interface GroupConfig {
+  option_keys: string[]
+  size_ids: number[]
+  category_id: string | null
+  domain_id: string | null
+  listing_type_id: string
+  offer_key: string | null
+  /** Nome genérico da família no canal (sem cor nem tamanho). */
+  family_name: string
+  /** by_option: nome de cada agrupamento (padrão: family_name + opção). */
+  partition_names: Record<string, string>
+  description: string | null
+  common_attributes: GroupAttribute[]
+  option_attributes: Record<string, GroupAttribute[]>
+  size_attributes: Record<string, GroupAttribute[]>
+  item_attributes: Record<string, GroupAttribute[]>
+  price: number | null
+  item_prices: Record<string, number>
+  max_quantity: number | null
+  /** public_id das mídias, na ordem (a primeira é a principal). */
+  option_pictures: Record<string, string[]>
+  common_pictures: string[]
+  /** Usuário confirmou usar foto de UNIDADE como principal de um kit. */
+  allow_unit_main_photo: boolean
+}
+
+export interface GroupPhoto {
+  publicId: string
+  url: string
+  /** kit = foto cadastrada no próprio kit; unit = foto de uma peça. */
+  kind: 'kit' | 'unit'
+  productId: number
+  variationId: number | null
+  optionKey: string | null
+  label: string
+}
+
+export const MAX_PICTURES = 12
+
+export function emptyConfig(): GroupConfig {
+  return {
+    option_keys: [], size_ids: [], category_id: null, domain_id: null, listing_type_id: 'gold_special', offer_key: null,
+    family_name: '', partition_names: {}, description: null, common_attributes: [], option_attributes: {},
+    size_attributes: {}, item_attributes: {}, price: null, item_prices: {}, max_quantity: null,
+    option_pictures: {}, common_pictures: [], allow_unit_main_photo: false,
+  }
+}
+
+export interface Combination {
+  optionKey: string
+  sizeId: number | null
+  candidate: GroupCandidate
+}
+
+/** Cruza opções × tamanhos selecionados. Combinação sem variação cadastrada vai em `missing`. */
+export function buildCombinations(
+  candidates: GroupCandidate[],
+  selection: { modality: GroupModality; pieces: number; optionKeys: string[]; sizeIds: number[] },
+): { combinations: Combination[]; missing: Array<{ optionKey: string; sizeId: number }> } {
+  const pool = candidates.filter((c) => c.modality === selection.modality && c.pieces === selection.pieces)
+  const combinations: Combination[] = []
+  const missing: Array<{ optionKey: string; sizeId: number }> = []
+  for (const optionKey of [...new Set(selection.optionKeys)]) {
+    for (const sizeId of [...new Set(selection.sizeIds)]) {
+      const found = pool.filter((c) => c.optionKey === optionKey && c.sizeId === sizeId)
+      // Duas variações para a mesma cor×tamanho: prefere a ativa de menor id.
+      const candidate = found.sort((a, b) => Number(b.active) - Number(a.active) || a.variationId - b.variationId)[0]
+      if (candidate) combinations.push({ optionKey, sizeId, candidate })
+      else missing.push({ optionKey, sizeId })
+    }
+  }
+  return { combinations, missing }
+}
+
+export function partitionKeyOf(mode: GroupMode, optionKey: string): string {
+  return mode === 'by_option' ? optionKey : 'all'
+}
+
+/** Nome enviado ao canal para cada item. */
+export function familyNameFor(mode: GroupMode, config: GroupConfig, optionKey: string, optionLabel: string): string {
+  if (mode === 'grouped') return config.family_name.trim()
+  return (config.partition_names[optionKey]?.trim() || `${config.family_name.trim()} ${optionLabel}`).trim()
+}
+
+const fold = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+
+/** `term` aparece em `name` como palavra inteira (sem acento/caixa)? */
+export function containsTerm(name: string, term: string): boolean {
+  const t = fold(term).trim()
+  if (!t) return false
+  const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`).test(fold(name))
+}
+
+/**
+ * Regras do nome genérico. Cor ou tamanho no nome separam a família no canal.
+ * Tamanhos de uma letra (P, M, G) só contam quando há barra (P/M, G/GG) ou
+ * duas letras, para não recusar nomes legítimos.
+ */
+export function validateFamilyNames(input: {
+  mode: GroupMode
+  config: GroupConfig
+  options: Array<{ key: string; label: string }>
+  colors: string[]
+  sizes: string[]
+  maxLength: number
+}): string[] {
+  const errors: string[] = []
+  const base = input.config.family_name.trim()
+  if (!base) return ['Informe o nome da família no canal.']
+  const names = input.options.map((o) => familyNameFor(input.mode, input.config, o.key, o.label))
+  const unique = input.mode === 'grouped' ? [base] : names
+  for (const n of unique) {
+    if (n.length > input.maxLength) errors.push(`Nome "${n}" passa de ${input.maxLength} caracteres (o canal cortaria o final).`)
+  }
+  for (const size of input.sizes) {
+    if (size.trim().length < 2) continue
+    if (unique.some((n) => containsTerm(n, size))) errors.push(`O nome não pode conter o tamanho "${size}".`)
+  }
+  if (input.mode === 'grouped') {
+    if (input.options.length > 1) {
+      for (const color of input.colors) {
+        if (containsTerm(base, color)) errors.push(`O nome agrupado não pode conter a cor "${color}".`)
+      }
+    }
+  } else if (new Set(names.map(fold)).size !== names.length) {
+    errors.push('Cada agrupamento separado precisa de um nome diferente.')
+  }
+  return [...new Set(errors)]
+}
+
+/** Fotos de um item, na ordem de envio. Sem seleção = fotos cadastradas na própria variação/produto. */
+export function picturesForItem(
+  config: GroupConfig,
+  library: GroupPhoto[],
+  item: { productId: number; variationId: number; optionKey: string },
+): GroupPhoto[] {
+  const byId = new Map(library.map((p) => [p.publicId, p]))
+  const chosen = [...(config.option_pictures[item.optionKey] ?? []), ...config.common_pictures]
+  const list = chosen.length
+    ? chosen.map((id) => byId.get(id)).filter((p): p is GroupPhoto => Boolean(p))
+    : library
+      .filter((p) => p.productId === item.productId && (p.variationId === null || p.variationId === item.variationId))
+      // Fotos da própria variação antes das do produto (mesma ordem da publicação individual).
+      .sort((a, b) => Number(a.variationId === null) - Number(b.variationId === null))
+  const seen = new Set<string>()
+  return list.filter((p) => !seen.has(p.url) && Boolean(seen.add(p.url))).slice(0, MAX_PICTURES)
+}
+
+/** Atributos do item: comuns ← cor/composição ← tamanho ← ajuste do item (o mais específico vence). */
+export function attributesForItem(
+  config: GroupConfig,
+  item: { variationId: number; optionKey: string; sizeId: number | null },
+): { common: GroupAttribute[]; specific: GroupAttribute[] } {
+  const merged = new Map<string, GroupAttribute>()
+  for (const list of [
+    config.option_attributes[item.optionKey],
+    item.sizeId == null ? undefined : config.size_attributes[String(item.sizeId)],
+    config.item_attributes[String(item.variationId)],
+  ]) {
+    for (const a of list ?? []) {
+      if ((a.value_id ?? '').toString().trim() || (a.value_name ?? '').toString().trim()) merged.set(a.id, a)
+    }
+  }
+  return { common: config.common_attributes.filter((a) => !merged.has(a.id)), specific: [...merged.values()] }
+}
+
+export type ItemState = 'published' | 'publishing' | 'failed' | 'pending'
+
+/**
+ * confirmed   → todos publicados e o canal devolveu o MESMO id de grupo;
+ * partial     → ainda há itens sem publicar;
+ * unconfirmed → publicados, mas o canal não devolveu o id de grupo;
+ * divergent   → o canal colocou itens da mesma partição em grupos diferentes.
+ */
+export type GroupingState = 'not_published' | 'partial' | 'confirmed' | 'unconfirmed' | 'divergent'
+
+export function groupingState(items: Array<{ state: ItemState; externalGroupId: string | null }>): GroupingState {
+  const published = items.filter((i) => i.state === 'published')
+  if (published.length === 0) return 'not_published'
+  const ids = new Set(published.map((i) => i.externalGroupId).filter(Boolean))
+  if (ids.size > 1) return 'divergent'
+  if (published.length < items.length) return 'partial'
+  return ids.size === 1 && published.every((i) => i.externalGroupId) ? 'confirmed' : 'unconfirmed'
+}

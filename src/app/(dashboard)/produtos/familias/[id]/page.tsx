@@ -30,12 +30,13 @@ export default async function FamiliaPage({ params }: { params: { id: string } }
     <div className="space-y-5">
       <div className="flex items-center gap-3">
         <Link href="/produtos/familias"><Button variant="ghost" size="icon" aria-label="Voltar para famílias"><ArrowLeft className="h-4 w-4" /></Button></Link>
-        <div>
+        <div className="flex-1">
           <h1 className="text-2xl font-semibold tracking-tight">{family.name}</h1>
           <p className="text-sm text-text-muted">
             {family.products.length} produto(s) · {family.colors.length} cor(es) · {family.sizes.length} tamanho(s) · {family.totalStock} peça(s) disponíveis · {family.kits.length} kit(s)
           </p>
         </div>
+        <Link href={`/produtos/familias/${family.id}/anunciar`}><Button>Criar anúncios agrupados</Button></Link>
       </div>
       <StockGrid family={family} />
       <KitsTable family={family} />

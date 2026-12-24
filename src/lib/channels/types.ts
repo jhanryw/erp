@@ -123,6 +123,8 @@ export interface ChannelAdapter {
   fetchListing(ref: ChannelListingRef): Promise<ChannelListingSnapshot>
   /** Leitura em LOTE (somente leitura), com erro por item. Opcional: sem ele, o core lê 1 a 1. */
   fetchListings?(externalListingIds: string[]): Promise<ChannelFetchResult[]>
+  /** Id do grupo/família que o canal atribuiu ao produto externo (ML: family_id). Opcional. */
+  resolveGroupId?(externalProductId: string): Promise<string | null>
   /** Atualiza conteúdo editável (título/imagens/atributos) de um anúncio existente. */
   updateListing(ref: ChannelListingRef, draft: Partial<ChannelListingDraft>): Promise<ChannelListingSnapshot>
   updatePrice(ref: ChannelListingRef, price: number): Promise<ChannelListingSnapshot>

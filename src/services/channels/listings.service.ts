@@ -207,6 +207,10 @@ export interface PublishVariationInput {
   /** Preço específico do canal (null/ausente = herda o preço do Qarvon). */
   channelPrice?: number | null
   attributes?: ChannelAttributeValue[]
+  /** Fotos escolhidas (URLs públicas, na ordem). Ausente = fotos da variação/produto. */
+  pictureUrls?: string[]
+  /** Teto da quantidade anunciada, aplicado já no envio e gravado no anúncio. */
+  maxQuantity?: number | null
 }
 
 export interface PublishInput {
@@ -453,7 +457,8 @@ async function publishOne(
   const price = resolveListingPrice(product, variation, vInput.channelPrice)
   if (!(price > 0)) return fail('invalid_price', 'Preço inválido.')
 
-  const pictures = validatePictureUrls(await d.source.loadPictures(session.companyId, product.id, pvid, { allowLegacyPhotoUrl: ctx.provider === 'mercadolivre' }))
+  const pictures = validatePictureUrls(vInput.pictureUrls
+    ?? await d.source.loadPictures(session.companyId, product.id, pvid, { allowLegacyPhotoUrl: ctx.provider === 'mercadolivre' }))
   if (pictures.valid.length === 0) {
     return fail('invalid_images', `Nenhuma imagem válida (JPG/PNG pública).${pictures.invalid.length ? ` Recusadas: ${pictures.invalid.map((i) => i.reason).join('; ')}` : ''}`)
   }
@@ -470,7 +475,12 @@ async function publishOne(
     .filter((id) => id !== 'SELLER_SKU' && !filled.has(id) && !(id === 'GTIN' && filled.has('EMPTY_GTIN_REASON')))
   if (missing.length > 0) return fail('missing_attributes', `Atributos obrigatórios sem valor: ${missing.join(', ')}.`)
 
-  const quantity = resolveListingQuantity(info)
+  const current = (await d.repo.listByProduct(session.companyId, product.id))
+    .find((r) => r.product_variation_id === pvid && r.integration_id === ctx.integrationId
+      && r.offer_key === input.offerKey && r.local_status !== 'closed')
+  // Teto informado agora vale sobre o gravado; retentativa sem informar mantém o gravado.
+  const maxQuantity = vInput.maxQuantity !== undefined ? vInput.maxQuantity : current?.max_quantity
+  const quantity = capListingQuantity(resolveListingQuantity(info), maxQuantity)
   const productName = (input.familyName?.trim() || product.name)
   // Kit de cor única já traz a cor no nome.
   const colorInName = product.is_kit && variation.color && productName.toLowerCase().includes(variation.color.toLowerCase())
@@ -494,9 +504,7 @@ async function publishOne(
   // Vínculo em 'error' sem id externo = a tentativa anterior PODE ter criado o
   // anúncio (timeout/5xx no POST). Nunca republica às cegas: reconcilia por SKU
   // antes (vincula se achar; se não achar, a linha volta a 'draft' e segue).
-  const existing = (await d.repo.listByProduct(session.companyId, product.id))
-    .find((r) => r.product_variation_id === pvid && r.integration_id === ctx.integrationId
-      && r.offer_key === input.offerKey && r.local_status !== 'closed')
+  const existing = current
   if (existing && !existing.external_listing_id && existing.local_status === 'error') {
     const rec = await safeReconcile(session.companyId, existing.id, { ...d, resolveChannel: async () => ctx, adapterFor: () => adapter })
     if (rec.outcome === 'attached') {
@@ -544,6 +552,8 @@ async function publishOne(
     at: new Date().toISOString(), stage: st, error, price, quantity, category_id: input.categoryId,
   })
   try {
+    // O teto é gravado ANTES de criar: se falhar, nada é publicado (e o fan-out já o respeita).
+    if (vInput.maxQuantity !== undefined) await d.repo.update(session.companyId, listingId, { max_quantity: vInput.maxQuantity })
     // Validação no canal ANTES de criar (ML: POST /items/validate). Erro → nada é publicado.
     const validationWarnings: string[] = []
     if (adapter.validateListing) {
@@ -1203,7 +1213,7 @@ function outdatedReasons(listing: ListingRow | undefined, currentPrice: number, 
   if (!la) return []
   const reasons: string[] = []
   if (la.price != null && Math.abs(Number(la.price) - currentPrice) > 0.009) reasons.push(`preço mudou (${la.price} → ${currentPrice})`)
-  const qty = resolveListingQuantity(info)
+  const qty = capListingQuantity(resolveListingQuantity(info), listing.max_quantity)
   if (la.quantity != null && la.quantity !== qty) reasons.push(`quantidade mudou (${la.quantity} → ${qty})`)
   return reasons
 }
