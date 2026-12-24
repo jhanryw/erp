@@ -2,7 +2,8 @@ import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { ArrowLeft } from 'lucide-react'
 import { requirePageRole } from '@/lib/auth/requirePageRole'
-import { loadFamilyCatalog, type FamilyCatalog } from '@/services/catalog/familyCatalog.service'
+import type { FamilyCatalog } from '@/services/catalog/familyCatalog.service'
+import { loadCommercialKits, type CommercialKit } from '@/services/catalog/catalogCommercial.service'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { listCatalogListings } from '@/services/catalog/catalogListings.service'
@@ -11,19 +12,17 @@ import { KitMatrixGenerator } from './KitMatrixGenerator'
 
 export const dynamic = 'force-dynamic'
 
-const TYPE_LABEL = { single_color: 'Cor única', fixed: 'Fixo', mixed: 'Sortido' } as const
-
 export default async function FamiliaPage({ params }: { params: { id: string } }) {
   const profile = await requirePageRole('gerente')
   if (!profile.company_id) return <p className="text-sm text-error">Usuário sem empresa vinculada.</p>
   const familyId = Number(params.id)
   if (!Number.isInteger(familyId) || familyId <= 0) notFound()
-  const result = await loadFamilyCatalog(profile.company_id, familyId)
+  const result = await loadCommercialKits(profile.company_id, familyId)
   if (!result.ok) {
     if (result.status === 404) notFound()
     return <Card className="p-5 text-sm text-error">{result.error}</Card>
   }
-  const family = result.data
+  const { family, kits } = result.data
   const listings = await listCatalogListings(profile.company_id, familyId)
 
   return (
@@ -33,13 +32,14 @@ export default async function FamiliaPage({ params }: { params: { id: string } }
         <div className="flex-1">
           <h1 className="text-2xl font-semibold tracking-tight">{family.name}</h1>
           <p className="text-sm text-text-muted">
-            {family.products.length} produto(s) · {family.colors.length} cor(es) · {family.sizes.length} tamanho(s) · {family.totalStock} peça(s) disponíveis · {family.kits.length} kit(s)
+            {family.products.length} produto(s) · {family.colors.length} cor(es) · {family.sizes.length} tamanho(s) · {family.totalStock} peça(s) disponíveis · {kits.length} kit(s) comercial(is)
           </p>
         </div>
-        <Link href={`/produtos/familias/${family.id}/anunciar`}><Button>Criar anúncios agrupados</Button></Link>
+        <Link href={`/produtos/familias/${family.id}/anunciar`}><Button variant="secondary">Oferta individual</Button></Link>
+        <Link href={`/produtos/familias/${family.id}/gerar`}><Button>Gerar anúncios em massa</Button></Link>
       </div>
       <StockGrid family={family} />
-      <KitsTable family={family} />
+      <KitsTable familyId={family.id} kits={kits} />
       {listings.ok
         ? <CatalogListings rows={listings.data} />
         : <Card className="p-5 text-sm text-error">Não foi possível carregar os anúncios: {listings.error}</Card>}
@@ -90,22 +90,21 @@ function StockGrid({ family }: { family: FamilyCatalog }) {
   )
 }
 
-function KitsTable({ family }: { family: FamilyCatalog }) {
+function KitsTable({ familyId, kits }: { familyId: number; kits: CommercialKit[] }) {
   return (
     <Card>
-      <h2 className="border-b border-border px-5 py-3 text-sm font-semibold">Kits desta família</h2>
-      {family.kits.length === 0 ? (
+      <h2 className="border-b border-border px-5 py-3 text-sm font-semibold">Kits comerciais (um por quantidade)</h2>
+      {kits.length === 0 ? (
         <p className="px-5 py-4 text-sm text-text-muted">Nenhum kit ainda. Gere abaixo — criar kit não movimenta estoque.</p>
       ) : (
         <ul className="divide-y divide-border">
-          {family.kits.map((k) => (
-            <li key={k.productId} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-5 py-2.5 text-sm">
-              <Link href={`/produtos/${k.productId}`} className="font-medium text-text-primary hover:underline">{k.name}</Link>
-              <span className="rounded bg-bg-overlay px-1.5 text-xs text-text-secondary">{TYPE_LABEL[k.type]}</span>
-              {!k.active && <span className="text-xs text-text-muted">inativo</span>}
-              <span className="ml-auto text-xs tabular-nums text-text-muted">
-                disponível: {k.variations.map((v) => `${v.size ?? 'Único'} ${v.available}`).join(' · ')}
-              </span>
+          {kits.map((k) => (
+            <li key={k.pieces}>
+              <Link href={`/produtos/familias/${familyId}/kits/${k.pieces}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-5 py-3 text-sm hover:bg-bg-overlay">
+                <span className="font-medium text-text-primary">{k.name}</span>
+                <span className="text-xs text-text-secondary">{k.options.map((o) => o.label).join(' · ')}</span>
+                <span className="ml-auto text-xs text-text-muted">{k.sizes.map((s) => s.name).join(', ')} · {k.variations.length} variação(ões)</span>
+              </Link>
             </li>
           ))}
         </ul>

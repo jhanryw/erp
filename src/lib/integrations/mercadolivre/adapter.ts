@@ -152,6 +152,21 @@ export function createMercadoLivreAdapter(ctx: MercadoLivreAdapterContext): Chan
       return put(ref, { status: 'active' })
     },
 
+    async closeListing(ref) {
+      return put(ref, { status: 'closed' })
+    },
+
+    // Doc "Descrição de produtos": altera-se com PUT ?api_version=2; POST só cria.
+    async updateDescription(ref, text) {
+      const path = `${itemPath(ref)}/description`
+      try {
+        await call('PUT', path, { plain_text: text }, { api_version: '2' })
+      } catch (err) {
+        if (!isMercadoLivreError(err) || err.kind !== 'not_found') throw err
+        await call('POST', path, { plain_text: text })
+      }
+    },
+
     async findListingsBySellerSku(sellerSku) {
       const res = await call<{ results?: string[] }>('GET', `/users/${encodeURIComponent(ctx.sellerId)}/items/search`, undefined, { seller_sku: sellerSku })
       const ids = (res.data?.results ?? []).slice(0, 10)

@@ -3,7 +3,7 @@ export const dynamic = 'force-dynamic'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { requireRole } from '@/lib/supabase/session'
 import { auditLog } from '@/lib/audit/log'
-import { canDeleteProduct, deleteProductCascade, getProductSnapshot, checkPriceChange } from '@/services/produtos.service'
+import { canDeleteProduct, deleteProductCascade, getProductSnapshot, checkPriceChange, isFamilyKit } from '@/services/produtos.service'
 import { createProductSkuBuilder, resolveVariantIdentitySuffix } from '@/lib/sku/product-sku-builder'
 import { getOrCreateColorSkuCode, getOrCreateSizeSkuCode } from '@/lib/sku/sku-dynamic'
 import { insertVariationWithRetry } from '@/lib/sku/sku-unique'
@@ -168,6 +168,15 @@ export async function PUT(
       { error: 'Variações de kit são criadas pela seção "Composição do kit" (SKU e componentes próprios).' },
       { status: 422 }
     )
+  }
+
+  // Tirar variação de kit de família apagaria a composição dela em cascata.
+  if (isKit && variations_to_delete?.length) {
+    const family = await isFamilyKit(productId)
+    if (!family.ok) return NextResponse.json({ error: family.error }, { status: family.status })
+    if (family.data) {
+      return NextResponse.json({ error: 'Variações de kit de família não podem ser removidas. Desative a variação.' }, { status: 409 })
+    }
   }
 
   // ── Merge: payload parcial + valores atuais do banco ────────────────────────

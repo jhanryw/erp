@@ -275,9 +275,12 @@ export class FakeMlMarket extends FakeMlApi {
       return json(201, this.view(item))
     }
     let m = path.match(/^\/items\/([A-Z0-9]+)\/description$/)
-    if (m && method === 'POST') {
+    if (m && (method === 'POST' || method === 'PUT')) {
       const it = this.items.get(m[1])
       if (!it) return json(404, { message: 'item not found' })
+      // Como na API: POST só cria; alterar é PUT (e PUT sem descrição é 404).
+      if (method === 'POST' && it.description != null) return json(400, { error: 'item.description.invalid', message: 'description already exists', status: 400 })
+      if (method === 'PUT' && it.description == null) return json(404, { error: 'not_found', message: 'description not found', status: 404 })
       it.description = String(payload.plain_text ?? '')
       return json(201, { plain_text: it.description })
     }
@@ -301,6 +304,14 @@ export class FakeMlMarket extends FakeMlApi {
       if (!it) return json(404, { message: 'item not found' })
       if (method === 'GET') return json(200, this.view(it))
       if (method === 'PUT') {
+        if (it.status === 'closed') return json(400, { error: 'item.status.invalid', message: 'closed item cannot be modified', status: 400 })
+        if (payload.status === 'closed') { it.status = 'closed'; it.sub_status = [] }
+        if (payload.pictures) it.pictures = payload.pictures as FakeItem['pictures']
+        if (payload.attributes) it.attributes = payload.attributes as FakeItem['attributes']
+        if (payload.title) {
+          if (this.userProductsSeller) return json(400, { error: 'item.title.not_modifiable', message: 'title not allowed', status: 400 })
+          it.title = String(payload.title)
+        }
         const warnings: Array<{ code: string; message: string }> = []
         if (payload.available_quantity != null) {
           it.available_quantity = Number(payload.available_quantity)

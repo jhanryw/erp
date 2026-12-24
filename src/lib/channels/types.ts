@@ -127,6 +127,9 @@ export interface ChannelAdapter {
   resolveGroupId?(externalProductId: string): Promise<string | null>
   /** Atualiza conteúdo editável (título/imagens/atributos) de um anúncio existente. */
   updateListing(ref: ChannelListingRef, draft: Partial<ChannelListingDraft>): Promise<ChannelListingSnapshot>
+  /** Encerramento DEFINITIVO. Ausente = o canal não tem a operação. */
+  closeListing?(ref: ChannelListingRef): Promise<ChannelListingSnapshot>
+  updateDescription?(ref: ChannelListingRef, text: string): Promise<void>
   updatePrice(ref: ChannelListingRef, price: number): Promise<ChannelListingSnapshot>
   /** Quantidade ABSOLUTA. 0 é válido (o canal trata como sem estoque). */
   updateQuantity(ref: ChannelListingRef, quantity: number): Promise<ChannelListingSnapshot>

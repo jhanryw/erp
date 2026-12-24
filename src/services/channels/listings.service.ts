@@ -636,6 +636,8 @@ export async function syncListing(
 ): Promise<ListingRow> {
   const d = resolveDeps(deps)
   const row = await loadPublished(d, companyId, listingId)
+  // Encerrado não recebe mais nada (o canal recusaria a cada rodada).
+  if (row.local_status === 'closed') return row
   const ctx = await d.resolveChannel(companyId, targetOf(row))
   assertPublishAllowed(ctx)
   if (row.integration_id !== ctx.integrationId) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
@@ -703,12 +705,84 @@ export async function syncListing(
 export async function pauseListing(companyId: number, listingId: number, deps?: ListingsServiceDeps): Promise<ListingRow> {
   const d = resolveDeps(deps)
   const row = await loadPublished(d, companyId, listingId)
+  if (row.local_status === 'closed') throw new ListingError('validation_failed', 'Anúncio encerrado: não dá para pausar ou reativar.')
   const ctx = await d.resolveChannel(companyId, targetOf(row))
   assertPublishAllowed(ctx)
   if (row.integration_id !== ctx.integrationId) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
   const snap = await d.adapterFor(ctx).pauseListing(refOf(row))
   await d.repo.update(companyId, listingId, { ...snapshotPatch(row, snap, 'paused'), last_error: null })
   channelLog(ctx, 'paused', { listing_id: listingId, external_listing_id: row.external_listing_id })
+  return (await d.repo.get(companyId, listingId))!
+}
+
+/** Anúncio publicado, não encerrado, da conta conectada e liberado para alteração. */
+async function loadEditable(d: ReturnType<typeof resolveDeps>, companyId: number, listingId: number) {
+  const row = await loadPublished(d, companyId, listingId)
+  if (row.local_status === 'closed') throw new ListingError('validation_failed', 'Anúncio encerrado não pode mais ser alterado.')
+  const ctx = await d.resolveChannel(companyId, targetOf(row))
+  assertPublishAllowed(ctx)
+  if (row.integration_id !== ctx.integrationId) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
+  return { row, ctx, adapter: d.adapterFor(ctx) }
+}
+
+/** Encerramento definitivo. Só é registrado quando o canal confirma status 'closed'. */
+export async function closeListing(companyId: number, listingId: number, deps?: ListingsServiceDeps): Promise<ListingRow> {
+  const d = resolveDeps(deps)
+  const { row, ctx, adapter } = await loadEditable(d, companyId, listingId)
+  if (!adapter.closeListing) throw new ListingError('validation_failed', 'Este canal não tem operação de encerramento.')
+  const snap = await adapter.closeListing(refOf(row))
+  if (snap.externalStatus !== 'closed') {
+    await d.repo.update(companyId, listingId, { ...snapshotPatch(row, snap), last_error: `O canal não encerrou o anúncio (situação ${snap.externalStatus ?? '—'}).` })
+    throw new ListingError('channel_error', 'O canal não confirmou o encerramento.')
+  }
+  await d.repo.update(companyId, listingId, { ...snapshotPatch(row, snap, 'closed'), stock_sync_pending: false, last_error: null })
+  channelLog(ctx, 'synced', { listing_id: listingId, external_listing_id: row.external_listing_id, reason: 'closed' })
+  return (await d.repo.get(companyId, listingId))!
+}
+
+export interface ListingContentPatch {
+  title?: string
+  description?: string
+  pictureUrls?: string[]
+  attributes?: ChannelAttributeValue[]
+}
+
+// Identificam a variação vendida: trocar seria anunciar outro produto.
+const IDENTITY_ATTRIBUTES = new Set(['SELLER_SKU', 'COLOR', 'SIZE', 'GTIN', 'PANTIES_NUMBER_BY_PACK', 'UNITS_PER_PACK'])
+
+/** Conteúdo de um anúncio publicado. O que o canal não permite falha com o motivo; nada é dado como feito sem resposta dele. */
+export async function updateListingContent(companyId: number, listingId: number, patch: ListingContentPatch, deps?: ListingsServiceDeps): Promise<ListingRow> {
+  const d = resolveDeps(deps)
+  const { row, ctx, adapter } = await loadEditable(d, companyId, listingId)
+  if (patch.title !== undefined && ctx.model !== 'legacy') {
+    throw new ListingError('validation_failed', 'Título não alterável: neste modelo (User Products) o Mercado Livre gera o título, e a alteração do nome de família não está confirmada na documentação. Ajuste no painel do canal ou publique um anúncio novo.')
+  }
+  const blocked = (patch.attributes ?? []).filter((a) => IDENTITY_ATTRIBUTES.has(a.id)).map((a) => a.id)
+  if (blocked.length) throw new ListingError('validation_failed', `Atributo que identifica a variação não pode mudar: ${blocked.join(', ')}.`)
+  if (patch.pictureUrls) {
+    const { valid, invalid } = validatePictureUrls(patch.pictureUrls)
+    if (!valid.length || invalid.length) throw new ListingError('invalid_images', invalid[0]?.reason ?? 'Nenhuma foto para enviar.')
+  }
+
+  try {
+    if (patch.description !== undefined) {
+      if (!adapter.updateDescription) throw new ListingError('validation_failed', 'Este canal não permite alterar a descrição por aqui.')
+      await adapter.updateDescription(refOf(row), patch.description)
+    }
+    if (patch.title !== undefined || patch.pictureUrls || patch.attributes) {
+      const product = await d.source.loadProduct(companyId, row.product_id)
+      const sku = product?.variations.find((v) => v.id === row.product_variation_id)?.sku
+      if (!sku) throw new ListingError('not_found', 'Produto/variação do anúncio não encontrado.')
+      const snap = await adapter.updateListing(refOf(row), { title: patch.title, pictureUrls: patch.pictureUrls, attributes: patch.attributes, sellerSku: sku })
+      await d.repo.update(companyId, listingId, snapshotPatch(row, snap))
+      if (patch.title !== undefined && snap.title !== patch.title) throw new ListingError('channel_error', 'O canal não aplicou o título.')
+    }
+    await d.repo.update(companyId, listingId, { last_error: null })
+    channelLog(ctx, 'synced', { listing_id: listingId, external_listing_id: row.external_listing_id, reason: 'content_updated' })
+  } catch (err) {
+    await d.repo.update(companyId, listingId, { last_error: `Conteúdo não atualizado: ${errorText(err)}` })
+    throw err
+  }
   return (await d.repo.get(companyId, listingId))!
 }
 
@@ -963,6 +1037,7 @@ export function aggregateOfferMetrics(rows: OfferSaleRow[]): Map<number | null, 
 export async function activateListing(companyId: number, listingId: number, deps?: ListingsServiceDeps): Promise<ListingRow> {
   const d = resolveDeps(deps)
   const row = await loadPublished(d, companyId, listingId)
+  if (row.local_status === 'closed') throw new ListingError('validation_failed', 'Anúncio encerrado: não dá para pausar ou reativar.')
   const ctx = await d.resolveChannel(companyId, targetOf(row))
   assertPublishAllowed(ctx)
   if (row.integration_id !== ctx.integrationId) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')

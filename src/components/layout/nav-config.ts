@@ -2,6 +2,7 @@ import {
   LayoutDashboard, ShoppingCart, Users, Package, Warehouse,
   Truck, TrendingUp, DollarSign, BarChart3, Brain,
   Settings, Gift, SendHorizonal, Globe, Wallet, MapPin, MessageSquare, ClipboardList,
+  Megaphone,
 } from 'lucide-react'
 import type { AppRole } from '@/types/roles'
 
@@ -37,6 +38,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { label: 'Repasses', href: '/envios/repasses', icon: Wallet },
       { label: 'Clientes', href: '/clientes', icon: Users },
       { label: 'Produtos', href: '/produtos', icon: Package },
+      { label: 'Anúncios', href: '/anuncios', icon: Megaphone, minRole: 'gerente' },
       { label: 'Pedidos Atacado', href: '/pedidos-atacado', icon: ClipboardList },
       { label: 'Estoque',       href: '/estoque',              icon: Warehouse },
       { label: 'Localizações',  href: '/estoque/localizacoes', icon: MapPin },

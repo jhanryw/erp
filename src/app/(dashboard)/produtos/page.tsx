@@ -89,9 +89,10 @@ async function resolveDisplayUrls<T extends { id: number; photo_url: string | nu
 export default async function ProdutosPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; page?: string; atacado?: string; situacao?: string; fornecedor?: string }>
+  searchParams: Promise<{ q?: string; page?: string; atacado?: string; situacao?: string; fornecedor?: string; registros?: string }>
 }) {
-  const { q, page, atacado, situacao, fornecedor } = await searchParams
+  const { q, page, atacado, situacao, fornecedor, registros } = await searchParams
+  const technical = registros === 'tecnicos'
   const supplierId = parseSupplierFilter(fornecedor)
   const search = q?.trim() || undefined
   const atacadoFilter = ATACADO_FILTERS.find((f) => f === atacado) as AtacadoFilter | undefined
@@ -112,7 +113,7 @@ export default async function ProdutosPage({
   const admin = createAdminClient() as any
   const [result, suppliers] = companyId
     ? await Promise.all([
-        listProductsForAdmin(admin, companyId, { search, atacado: atacadoFilter, situacao: situacaoFilter, supplierId, page: Number(page) || 1 }),
+        listProductsForAdmin(admin, companyId, { search, atacado: atacadoFilter, situacao: situacaoFilter, supplierId, page: Number(page) || 1, technical }),
         listSuppliersForFilter(admin, companyId),
       ])
     : [{ products: [], summaries: new Map(), total: 0, page: 1, totalPages: 1 }, [] as SupplierOption[]]
@@ -131,6 +132,7 @@ export default async function ProdutosPage({
       wholesaleStatus: summary?.status ?? 'disabled',
       hasImage: summary?.hasImage ?? false,
       isKit: p.product_kind === 'kit',
+      kit: p.kit,
     }
   })
 
@@ -138,7 +140,8 @@ export default async function ProdutosPage({
     <ProdutosFullView
       rows={rows} total={result.total} page={result.page} totalPages={result.totalPages}
       search={search} atacado={atacadoFilter} situacao={situacaoFilter}
-      suppliers={suppliers} supplierId={supplierId}
+      suppliers={suppliers} supplierId={supplierId} technical={technical}
+      hasKits={technical || result.products.some((p) => p.kit)}
       canManageFamilies={!!profile && hasMinRole(profile.role, 'gerente')}
     />
   )
@@ -147,8 +150,10 @@ export default async function ProdutosPage({
 // ─── Visão completa (admin/gerente) ────────────────────────────────────────────
 
 function ProdutosFullView({
-  rows, total, page, totalPages, search, atacado, situacao, suppliers, supplierId, canManageFamilies,
+  rows, total, page, totalPages, search, atacado, situacao, suppliers, supplierId, canManageFamilies, technical, hasKits,
 }: {
+  technical: boolean
+  hasKits: boolean
   rows: ProductTableRow[]
   total: number
   page: number
@@ -193,6 +198,15 @@ function ProdutosFullView({
         </Suspense>
       </div>
 
+      {hasKits && (
+        <p className="text-xs text-text-muted">
+          {technical ? 'Registros técnicos: cada cor de kit aparece separada.' : 'Cada kit aparece uma vez por família e quantidade.'}{' '}
+          <Link className="text-brand hover:underline" href={technical ? '/produtos' : `/produtos?registros=tecnicos${search ? `&q=${encodeURIComponent(search)}` : ''}`}>
+            {technical ? 'Voltar à visão comercial' : 'Ver registros técnicos'}
+          </Link>
+        </p>
+      )}
+
       {rows.length === 0 ? (
         <EmptyState
           icon={<Package className="h-4 w-4" />}
@@ -202,10 +216,10 @@ function ProdutosFullView({
         />
       ) : (
         <>
-          <ProductsTable rows={rows} total={total} />
+          <ProductsTable rows={rows} total={total} canManageKits={canManageFamilies} />
           <Pagination
             page={page} totalPages={totalPages} baseUrl="/produtos" query={search}
-            extraParams={{ atacado, situacao, [SUPPLIER_QUERY_PARAM]: supplierId !== undefined ? String(supplierId) : undefined }}
+            extraParams={{ atacado, situacao, registros: technical ? 'tecnicos' : undefined, [SUPPLIER_QUERY_PARAM]: supplierId !== undefined ? String(supplierId) : undefined }}
           />
         </>
       )}

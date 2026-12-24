@@ -5,7 +5,8 @@
  *   unit / single_color → a cor;  fixed / mixed → o kit (composição).
  */
 
-export type GroupModality = 'unit' | 'single_color' | 'fixed' | 'mixed'
+/** combined = cor única + fixo + sortido como opções da mesma oferta. */
+export type GroupModality = 'unit' | 'single_color' | 'fixed' | 'mixed' | 'combined'
 /** grouped = uma oferta com todas as opções e tamanhos; by_option = uma por cor/composição. */
 export type GroupMode = 'grouped' | 'by_option'
 
@@ -54,8 +55,11 @@ export interface GroupConfig {
   /** public_id das mídias, na ordem (a primeira é a principal). */
   option_pictures: Record<string, string[]>
   common_pictures: string[]
+  keep_own_pictures?: boolean
   /** Usuário confirmou usar foto de UNIDADE como principal de um kit. */
   allow_unit_main_photo: boolean
+  /** Usuário aceitou publicar mesmo havendo outra oferta da variação no mesmo tipo de anúncio. */
+  allow_duplicate?: boolean
 }
 
 export interface GroupPhoto {
@@ -80,6 +84,10 @@ export function emptyConfig(): GroupConfig {
   }
 }
 
+export function inModality(c: Pick<GroupCandidate, 'modality'>, modality: GroupModality): boolean {
+  return modality === 'combined' ? c.modality !== 'unit' : c.modality === modality
+}
+
 export interface Combination {
   optionKey: string
   sizeId: number | null
@@ -91,7 +99,7 @@ export function buildCombinations(
   candidates: GroupCandidate[],
   selection: { modality: GroupModality; pieces: number; optionKeys: string[]; sizeIds: number[] },
 ): { combinations: Combination[]; missing: Array<{ optionKey: string; sizeId: number }> } {
-  const pool = candidates.filter((c) => c.modality === selection.modality && c.pieces === selection.pieces)
+  const pool = candidates.filter((c) => inModality(c, selection.modality) && c.pieces === selection.pieces)
   const combinations: Combination[] = []
   const missing: Array<{ optionKey: string; sizeId: number }> = []
   for (const optionKey of [...new Set(selection.optionKeys)]) {
@@ -163,20 +171,25 @@ export function validateFamilyNames(input: {
   return [...new Set(errors)]
 }
 
-/** Fotos de um item, na ordem de envio. Sem seleção = fotos cadastradas na própria variação/produto. */
+/**
+ * Fotos de um item: as escolhidas para a cor e depois as comuns. Sem seleção
+ * alguma, as do próprio cadastro. keep_own_pictures (padrões da família): as
+ * comuns COMPLEMENTAM as fotos do cadastro em vez de substituí-las.
+ */
 export function picturesForItem(
   config: GroupConfig,
   library: GroupPhoto[],
   item: { productId: number; variationId: number; optionKey: string },
 ): GroupPhoto[] {
   const byId = new Map(library.map((p) => [p.publicId, p]))
-  const chosen = [...(config.option_pictures[item.optionKey] ?? []), ...config.common_pictures]
-  const list = chosen.length
-    ? chosen.map((id) => byId.get(id)).filter((p): p is GroupPhoto => Boolean(p))
-    : library
-      .filter((p) => p.productId === item.productId && (p.variationId === null || p.variationId === item.variationId))
-      // Fotos da própria variação antes das do produto (mesma ordem da publicação individual).
-      .sort((a, b) => Number(a.variationId === null) - Number(b.variationId === null))
+  const resolve = (ids: string[]) => ids.map((id) => byId.get(id)).filter((p): p is GroupPhoto => Boolean(p))
+  const chosen = resolve(config.option_pictures[item.optionKey] ?? [])
+  const useOwn = !chosen.length && (config.keep_own_pictures || !config.common_pictures.length)
+  const own = !useOwn ? chosen : library
+    .filter((p) => p.productId === item.productId && (p.variationId === null || p.variationId === item.variationId))
+    // Fotos da própria variação antes das do produto (mesma ordem da publicação individual).
+    .sort((a, b) => Number(a.variationId === null) - Number(b.variationId === null))
+  const list = [...own, ...resolve(config.common_pictures)]
   const seen = new Set<string>()
   return list.filter((p) => !seen.has(p.url) && Boolean(seen.add(p.url))).slice(0, MAX_PICTURES)
 }

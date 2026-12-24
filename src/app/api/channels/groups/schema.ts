@@ -28,13 +28,15 @@ export const groupConfigSchema = z.object({
   max_quantity: z.number().int().min(1).max(100_000).nullable(),
   option_pictures: z.record(pictures),
   common_pictures: pictures,
+  keep_own_pictures: z.boolean().optional(),
   allow_unit_main_photo: z.boolean(),
+  allow_duplicate: z.boolean().optional(),
 })
 
 export const saveGroupSchema = z.object({
   family_id: z.number().int().positive(),
   name: z.string().trim().min(1).max(120),
-  modality: z.enum(['unit', 'single_color', 'fixed', 'mixed']),
+  modality: z.enum(['unit', 'single_color', 'fixed', 'mixed', 'combined']),
   pieces: z.number().int().min(1).max(100),
   mode: z.enum(['grouped', 'by_option']),
   config: groupConfigSchema,

@@ -40,10 +40,22 @@ function failure(error: string, status = 500): ServiceError {
 
 // ─── Verificações de integridade ──────────────────────────────────────────────
 
+/** Kit criado pela matriz da família. Na dúvida (erro de leitura), falha fechado. */
+export async function isFamilyKit(productId: number): Promise<ServiceOutcome<boolean>> {
+  const { data, error } = await (createAdminClient() as any)
+    .from('kit_specs')
+    .select('product_id')
+    .eq('product_id', productId)
+    .maybeSingle() as { data: { product_id: number } | null; error: { message: string } | null }
+  if (error) return failure(error.message)
+  return success(!!data)
+}
+
 /**
  * Verifica se um produto pode ser excluído com segurança.
  *
  * Regras:
+ * 0. Kit de família (kit_specs) não é excluído: desative-o.
  * 1. Produto não pode ter estoque positivo em nenhuma variação.
  * 2. Produto não pode ter itens de venda associados.
  *
@@ -51,6 +63,17 @@ function failure(error: string, status = 500): ServiceError {
  */
 export async function canDeleteProduct(productId: number): Promise<ServiceOutcome<{ variationIds: number[] }>> {
   const admin = createAdminClient()
+
+  // Regra 0: kit de família nunca passa pelas outras regras (não tem saldo nem
+  // costuma ter vendas) e a exclusão leva composição e especificação em cascata.
+  const family = await isFamilyKit(productId)
+  if (!family.ok) return family
+  if (family.data) {
+    return failure(
+      'Este produto é um kit de família e não pode ser excluído: a composição e o kit comercial seriam apagados. Para tirá-lo de uso, desative-o.',
+      409
+    )
+  }
 
   // Buscar variações
   const { data: variations, error: varErr } = await admin

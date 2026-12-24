@@ -32,7 +32,8 @@ const PACK_ATTRIBUTE = 'PANTIES_NUMBER_BY_PACK'
 export interface GroupRow {
   id: number
   company_id: number
-  integration_id: number
+  /** null = rascunho para um canal sem conta/adapter (não publicável). */
+  integration_id: number | null
   provider: string
   family_id: number
   name: string
@@ -61,6 +62,7 @@ export interface GroupsRepo {
   create(row: Omit<GroupRow, 'id'>, userId: string): Promise<GroupRow>
   get(companyId: number, id: number): Promise<GroupRow | null>
   list(companyId: number, familyId: number): Promise<GroupRow[]>
+  listAll(companyId: number): Promise<GroupRow[]>
   update(companyId: number, id: number, patch: Partial<Pick<GroupRow, 'name' | 'modality' | 'pieces' | 'mode' | 'config'>>): Promise<void>
   remove(companyId: number, id: number): Promise<void>
   items(companyId: number, groupId: number): Promise<GroupItemRow[]>
@@ -159,13 +161,14 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
   const group = await d.groups.get(companyId, groupId)
   if (!group) throw new ListingError('not_found', 'Agrupamento não encontrado.')
   const config: GroupConfig = { ...emptyConfig(), ...group.config }
+  if (group.integration_id == null) throw new ListingError('validation_failed', `Rascunho para ${group.provider}: ainda não há integração para publicar neste canal.`)
   const ctx = await d.listings.resolveChannel(companyId)
   if (ctx.integrationId !== group.integration_id || ctx.provider !== group.provider) {
     throw new ListingError('not_connected', 'O agrupamento pertence a uma conta que não está mais conectada.')
   }
   const family = await d.loadFamily(companyId, group.family_id)
   const [itemRows, photos] = await Promise.all([d.groups.items(companyId, groupId), d.loadPhotos(companyId, family)])
-  const listings = await liveListings(d, companyId, group.integration_id, itemRows.map((i) => i.product_id))
+  const listings = await liveListings(d, companyId, ctx.integrationId, itemRows.map((i) => i.product_id))
   const availability = await d.listings.availability(companyId, itemRows.map((i) => i.product_variation_id))
   const sources = new Map<number, ProductSource | null>()
   for (const id of [...new Set(itemRows.map((i) => i.product_id))]) sources.set(id, await d.listings.source.loadProduct(companyId, id))
@@ -247,7 +250,7 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
 
         if (category) {
           const all = [...common, ...specific]
-          if (group.modality === 'mixed' && all.some((a) => ['COLOR', 'MAIN_COLOR'].includes(a.id) && colors.some((color) => containsTerm(a.value_name ?? '', color)))) {
+          if (c.modality === 'mixed' && all.some((a) => ['COLOR', 'MAIN_COLOR'].includes(a.id) && colors.some((color) => containsTerm(a.value_name ?? '', color)))) {
             blockers.push('Kit sortido não pode informar uma cor específica.')
           }
           const ids = new Set(category.attributes.filter((a) => a.required || a.new_required).map((a) => a.id.toUpperCase()))
@@ -267,7 +270,7 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
 
         const duplicate = listings.find((l) => l.product_variation_id === row.product_variation_id && l.offer_key !== offerKey
           && l.listing_type_id === config.listing_type_id && (l.external_listing_id || l.local_status === 'publishing'))
-        if (duplicate) blockers.push(`Já existe anúncio desta variação com o mesmo tipo (oferta "${duplicate.offer_key}"): publicar de novo seria duplicado.`)
+        if (duplicate && !config.allow_duplicate) blockers.push(`Já existe anúncio desta variação com o mesmo tipo (oferta "${duplicate.offer_key}"): o Mercado Livre pode recusar ou penalizar o duplicado. Marque "permitir duplicado" se quiser tentar.`)
 
         const dims = resolveProductShippingDimensions(source.physical, variation?.physical ?? null)
         if (dims.weightKg == null || dims.dimensionsPartial || dims.lengthCm == null) {
@@ -384,7 +387,7 @@ export async function saveListingGroup(
     const current = await d.groups.get(session.companyId, id)
     if (!current || current.family_id !== input.familyId) throw new ListingError('not_found', 'Agrupamento não encontrado.')
     existing = await d.groups.items(session.companyId, id)
-    const listings = await liveListings(d, session.companyId, current.integration_id, existing.map((i) => i.product_id))
+    const listings = current.integration_id == null ? [] : await liveListings(d, session.companyId, current.integration_id, existing.map((i) => i.product_id))
     const offerKey = normalizeOfferKey(current.config.offer_key, current.config.listing_type_id)
     const published = existing.filter((i) => listings.some((l) => l.product_variation_id === i.product_variation_id && l.offer_key === offerKey && l.external_listing_id))
     if (published.length) {
@@ -414,7 +417,7 @@ export async function deleteListingGroup(companyId: number, groupId: number, dep
   const group = await d.groups.get(companyId, groupId)
   if (!group) throw new ListingError('not_found', 'Agrupamento não encontrado.')
   const items = await d.groups.items(companyId, groupId)
-  const listings = await liveListings(d, companyId, group.integration_id, items.map((i) => i.product_id))
+  const listings = group.integration_id == null ? [] : await liveListings(d, companyId, group.integration_id, items.map((i) => i.product_id))
   const offerKey = normalizeOfferKey(group.config.offer_key, group.config.listing_type_id)
   if (items.some((i) => listings.some((l) => l.product_variation_id === i.product_variation_id && l.offer_key === offerKey && l.external_listing_id))) {
     throw new ListingError('validation_failed', 'Há anúncios publicados neste agrupamento. Nada é excluído no canal automaticamente.')
@@ -615,6 +618,11 @@ export function createSupabaseGroupsRepo(): GroupsRepo {
     },
     async list(companyId, familyId) {
       const { data, error } = await admin.from('channel_listing_groups').select('*').eq('company_id', companyId).eq('family_id', familyId).order('id')
+      check(error)
+      return (data ?? []) as GroupRow[]
+    },
+    async listAll(companyId) {
+      const { data, error } = await admin.from('channel_listing_groups').select('*').eq('company_id', companyId).order('family_id').order('pieces').order('id').limit(1000)
       check(error)
       return (data ?? []) as GroupRow[]
     },

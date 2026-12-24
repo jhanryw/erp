@@ -1,19 +1,20 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
-import { AttributeInput, CreateSizeChartForm } from '@/components/channels/channel-listings-panel'
+import { AttributeInput } from '@/components/channels/channel-listings-panel'
+import { SizeChartPicker } from './SizeChartPicker'
+import { mergeProfiles, type CatalogProfile } from '@/lib/catalog/offerPlanner'
 import { ProductMediaManager } from '@/app/(dashboard)/produtos/_components/product-media'
 import { formatCurrency } from '@/lib/utils/currency'
-import { emptyConfig, type GroupCandidate, type GroupConfig, type GroupMode, type GroupModality, type GroupPhoto, type GroupingState } from '@/lib/channels/grouping'
+import { emptyConfig, inModality, type GroupCandidate, type GroupConfig, type GroupMode, type GroupModality, type GroupPhoto, type GroupingState } from '@/lib/channels/grouping'
 import type { GroupView } from '@/services/channels/listingGroups.service'
 import type { MercadoLivrePublishForm } from '@/services/channels/mercadolivreChannel'
 import type { CategorySuggestion } from '@/lib/integrations/mercadolivre/catalog'
-import type { SizeChart, SizeChartSummary } from '@/lib/integrations/mercadolivre/sizeCharts'
 import type { ChannelAttributeValue } from '@/lib/channels/types'
 
 interface Options {
@@ -24,7 +25,7 @@ interface Options {
 }
 interface Summary { id: number; name: string; modality: GroupModality; pieces: number; mode: GroupMode }
 
-const MODALITY: Record<GroupModality, string> = { unit: 'Unidade', single_color: 'Kit de cor única', fixed: 'Kit fixo (composição definida)', mixed: 'Kit sortido' }
+const MODALITY: Record<GroupModality, string> = { unit: 'Unidade', single_color: 'Kit de cor única', fixed: 'Kit fixo (composição definida)', mixed: 'Kit sortido', combined: 'Todas as composições (cor única, fixo e sortido)' }
 const GROUPING: Record<GroupingState, { label: string; variant: 'success' | 'warning' | 'error' | 'default' }> = {
   not_published: { label: 'não publicado', variant: 'default' },
   partial: { label: 'publicação parcial', variant: 'warning' },
@@ -46,7 +47,7 @@ const toggle = <T,>(list: T[], item: T): T[] => (list.includes(item) ? list.filt
 const money = (raw: string) => { const n = Number(raw.replace(',', '.')); return raw.trim() && n > 0 ? n : null }
 
 /** Galeria para escolher e ordenar fotos já cadastradas (nada é copiado). */
-function PhotoPicker({ photos, selected, onChange, first }: { photos: GroupPhoto[]; selected: string[]; onChange: (ids: string[]) => void; first?: string }) {
+export function PhotoPicker({ photos, selected, onChange, first }: { photos: GroupPhoto[]; selected: string[]; onChange: (ids: string[]) => void; first?: string }) {
   const library = uniq(photos, (p) => p.publicId).sort((a, b) => Number(b.optionKey === first) - Number(a.optionKey === first))
   if (!library.length) return <p className="text-xs text-warning">Nenhuma foto cadastrada nesta família.</p>
   return (
@@ -67,7 +68,12 @@ function PhotoPicker({ photos, selected, onChange, first }: { photos: GroupPhoto
   )
 }
 
-export function GroupPublisher({ familyId }: { familyId: number }) {
+export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
+  familyId: number; initialGroupId?: number | null
+  /** Padrões salvos da família/quantidade: a oferta nova já nasce preenchida. */
+  defaults?: { family: CatalogProfile; byPieces: Record<number, CatalogProfile> }
+}) {
+  const opened = useRef(false)
   const [options, setOptions] = useState<Options | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [groups, setGroups] = useState<Summary[]>([])
@@ -85,9 +91,6 @@ export function GroupPublisher({ familyId }: { familyId: number }) {
   const [suggestions, setSuggestions] = useState<CategorySuggestion[]>([])
   const [form, setForm] = useState<MercadoLivrePublishForm | null>(null)
   const [listingTypes, setListingTypes] = useState<Array<{ id: string; name: string }>>([])
-  const [charts, setCharts] = useState<SizeChartSummary[] | null>(null)
-  const [chart, setChart] = useState<SizeChart | null>(null)
-  const [creatingChart, setCreatingChart] = useState(false)
   const [uploadFor, setUploadFor] = useState<number | null>(null)
 
   const [busy, setBusy] = useState<string | null>(null)
@@ -108,6 +111,26 @@ export function GroupPublisher({ familyId }: { familyId: number }) {
     }
   }, [familyId])
   useEffect(() => { loadOptions() }, [loadOptions])
+  // Atalho da central de anúncios: ?oferta=<id> abre a oferta direto.
+  useEffect(() => {
+    const target = groups.find((g) => g.id === initialGroupId)
+    if (target && !opened.current) { opened.current = true; open(target) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groups, initialGroupId])
+
+  // Oferta nova nasce com os padrões da família (e os do Kit N por cima).
+  useEffect(() => {
+    if (!defaults || !options || !pieces || groupId) return
+    const p = mergeProfiles(defaults.family, defaults.byPieces[pieces])
+    if (!p.category_id) return
+    setConfig((c) => (c.category_id ? c : {
+      ...c, category_id: p.category_id!, domain_id: p.domain_id ?? null, common_attributes: p.common_attributes ?? [],
+      size_attributes: p.size_attributes ?? {}, common_pictures: p.common_pictures ?? [], keep_own_pictures: true, option_pictures: p.option_pictures ?? {},
+      description: p.description_template && !/\{\w+\}/.test(p.description_template) ? p.description_template : c.description,
+    }))
+    loadCategory(p.category_id, options.candidates.find((x) => x.pieces === pieces)?.productId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [options, pieces, groupId])
 
   const change = (patch: Partial<GroupConfig>) => { setConfig((c) => ({ ...c, ...patch })); setDirty(true); setConfirmed(false) }
 
@@ -115,9 +138,10 @@ export function GroupPublisher({ familyId }: { familyId: number }) {
   if (!options) return <p className="text-sm text-text-muted">Carregando…</p>
 
   const piecesList = [...new Set(options.candidates.map((c) => c.pieces))].sort((a, b) => a - b)
-  const modalities = [...new Set(options.candidates.filter((c) => c.pieces === pieces).map((c) => c.modality))]
+  const kinds = [...new Set(options.candidates.filter((c) => c.pieces === pieces).map((c) => c.modality))]
+  const modalities: GroupModality[] = kinds.length > 1 ? [...kinds, 'combined'] : kinds
   const activeModality = modalities.includes(modality) ? modality : modalities[0] ?? 'unit'
-  const pool = options.candidates.filter((c) => c.pieces === pieces && c.modality === activeModality)
+  const pool = options.candidates.filter((c) => c.pieces === pieces && inModality(c, activeModality))
   const optionList = uniq(pool, (c) => c.optionKey)
   const sizeList = uniq(pool.filter((c) => c.sizeId != null), (c) => c.sizeId)
   const published = view?.items.some((i) => i.state === 'published') ?? false
@@ -136,7 +160,7 @@ export function GroupPublisher({ familyId }: { familyId: number }) {
 
   function reset(nextPieces = pieces) {
     setGroupId(null); setView(null); setName(''); setPieces(nextPieces); setConfig(emptyConfig())
-    setForm(null); setSuggestions([]); setCharts(null); setChart(null); setDirty(true); setConfirmed(false)
+    setForm(null); setSuggestions([]); setDirty(true); setConfirmed(false)
   }
 
   async function searchCategory() {
@@ -152,33 +176,8 @@ export function GroupPublisher({ familyId }: { familyId: number }) {
         api<MercadoLivrePublishForm>(`/api/integrations/mercadolivre/categories/${categoryId}${productId ? `?product_id=${productId}` : ''}`),
         api<{ listing_types: Array<{ id: string; name: string }> }>(`/api/integrations/mercadolivre/listing-types?category_id=${categoryId}`).catch(() => ({ listing_types: [] })),
       ])
-      setForm(f); setListingTypes(t.listing_types); setCharts(null); setChart(null)
+      setForm(f); setListingTypes(t.listing_types)
     } catch (e) { toast.error(message(e)); setForm(null) }
-  }
-
-  async function findCharts() {
-    if (!config.domain_id) { toast.error('Escolha a categoria pela sugestão para buscar tabelas.'); return }
-    try {
-      const r = await api<{ charts: SizeChartSummary[] }>('/api/integrations/mercadolivre/size-charts/search', {
-        method: 'POST', body: JSON.stringify({ domain_id: config.domain_id, attributes: config.common_attributes.filter((a) => a.id !== grid?.grid_attribute_id) }),
-      })
-      setCharts(r.charts)
-    } catch (e) { toast.error('Tabela de medidas', { description: message(e) }) }
-  }
-
-  async function chooseChart(id: string) {
-    if (!id || !grid) return
-    try {
-      const { chart: ch } = await api<{ chart: SizeChart }>(`/api/integrations/mercadolivre/size-charts/${id}`)
-      setChart(ch)
-      const norm = (x: string) => x.toUpperCase().replace(/\s+/g, '')
-      const sizeAttributes = { ...config.size_attributes }
-      for (const s of chosenSizes) {
-        const hits = ch.rows.filter((r) => r.sizes.some((x) => norm(x) === norm(s.size ?? '')))
-        if (hits.length === 1) sizeAttributes[String(s.sizeId)] = withValue(sizeAttributes[String(s.sizeId)], { id: grid.row_attribute_id, value_name: hits[0].id })
-      }
-      change({ size_attributes: sizeAttributes, common_attributes: withValue(config.common_attributes, { id: grid.grid_attribute_id, value_name: ch.id }) })
-    } catch (e) { toast.error('Tabela de medidas', { description: message(e) }) }
   }
 
   async function open(g: Summary) {
@@ -236,6 +235,15 @@ export function GroupPublisher({ familyId }: { familyId: number }) {
     try {
       await api(`/api/channels/groups/${groupId}`, { method: 'DELETE' })
       setGroups((g) => g.filter((x) => x.id !== groupId)); reset()
+    } catch (e) { toast.error(message(e)) }
+  }
+
+  async function saveAsDefault() {
+    try {
+      await api(`/api/catalog/families/${familyId}/profile`, { method: 'PUT', body: JSON.stringify({ pieces: 0, channel: 'mercadolivre', config: {
+        category_id: config.category_id, domain_id: config.domain_id, common_attributes: config.common_attributes, size_attributes: config.size_attributes,
+      } }) })
+      toast.success('Categoria, atributos e tabela de medidas viraram o padrão da família.')
     } catch (e) { toast.error(message(e)) }
   }
 
@@ -303,6 +311,10 @@ export function GroupPublisher({ familyId }: { familyId: number }) {
               </label>
             ))}
           </div>
+          <label className="flex items-center gap-1.5 text-xs text-text-muted">
+            <input type="checkbox" checked={Boolean(config.allow_duplicate)} onChange={(e) => change({ allow_duplicate: e.target.checked })} />
+            Permitir duplicado (variação já anunciada em outra oferta do mesmo tipo; o canal pode recusar)
+          </label>
           <p className="pt-1 text-xs text-text-muted">{combos} combinação(ões) de produtos já cadastrados.</p>
         </div>
       </Card>
@@ -322,6 +334,7 @@ export function GroupPublisher({ familyId }: { familyId: number }) {
           ))}
         </div>
         {config.category_id && <p className="text-xs text-text-muted">{form ? form.category.path.map((p) => p.name).join(' › ') : config.category_id}</p>}
+        {config.category_id && <button type="button" className="text-xs text-brand hover:underline" onClick={saveAsDefault}>Salvar categoria, atributos e tabela como padrão da família</button>}
         <div className="grid gap-3 sm:grid-cols-3">
           <label className={label}>Nome no canal, sem cor nem tamanho *
             <input className={input} maxLength={form?.category.max_title_length ?? 60} placeholder={`Kit ${pieces} ${options.family.name}`} value={config.family_name} onChange={(e) => change({ family_name: e.target.value })} />
@@ -379,38 +392,8 @@ export function GroupPublisher({ familyId }: { familyId: number }) {
           </>
         )}
         {grid && (
-          <div className="space-y-2">
-            <p className="text-xs font-semibold uppercase text-text-muted">Tabela de medidas</p>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="secondary" onClick={findCharts}>Buscar tabelas</Button>
-              {charts && charts.length > 0 && (
-                <select className="input-base h-9 max-w-md text-sm" value={chart?.id ?? ''} onChange={(e) => chooseChart(e.target.value)} aria-label="Tabela de medidas">
-                  <option value="">Escolha a tabela…</option>
-                  {charts.map((c) => <option key={c.id} value={c.id}>{c.name || c.id}</option>)}
-                </select>
-              )}
-              {charts && !creatingChart && <button type="button" className="text-xs text-brand hover:underline" onClick={() => setCreatingChart(true)}>Criar tabela</button>}
-              {valueOf(config.common_attributes, grid.grid_attribute_id)?.value_name && <span className="text-xs text-text-muted">Tabela selecionada: {valueOf(config.common_attributes, grid.grid_attribute_id)!.value_name}</span>}
-            </div>
-            {creatingChart && config.domain_id && (
-              <CreateSizeChartForm domainId={config.domain_id} productName={config.family_name || options.family.name} commonValues={config.common_attributes}
-                sizes={chosenSizes.map((s) => s.size!).filter(Boolean)} onCancel={() => setCreatingChart(false)}
-                onCreated={(c) => { setCreatingChart(false); setCharts([{ id: c.id, name: c.name, type: c.type, main_attribute_id: c.main_attribute_id }, ...(charts ?? [])]); chooseChart(c.id) }} />
-            )}
-            {chart && (
-              <div className="grid gap-3 sm:grid-cols-4">
-                {chosenSizes.map((s) => (
-                  <label key={s.sizeId} className={label}>Linha para {s.size}
-                    <select className={input} value={valueOf(config.size_attributes[String(s.sizeId)], grid.row_attribute_id)?.value_name ?? ''}
-                      onChange={(e) => change({ size_attributes: { ...config.size_attributes, [String(s.sizeId)]: withValue(config.size_attributes[String(s.sizeId)], { id: grid.row_attribute_id, value_name: e.target.value }) } })}>
-                      <option value="">—</option>
-                      {chart.rows.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-                    </select>
-                  </label>
-                ))}
-              </div>
-            )}
-          </div>
+          <SizeChartPicker key={groupId ?? 'new'} domainId={config.domain_id} grid={grid} productName={config.family_name || options.family.name}
+            sizes={chosenSizes.map((x) => ({ sizeId: x.sizeId!, size: x.size! }))} commonAttributes={config.common_attributes} sizeAttributes={config.size_attributes} onChange={change} />
         )}
       </Card>
 

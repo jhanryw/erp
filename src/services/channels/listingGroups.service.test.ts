@@ -28,6 +28,7 @@ class MemoryGroups implements GroupsRepo {
   private nextItem = 1
   async create(row: Omit<GroupRow, 'id'>) { const g = { ...row, id: this.nextGroup++ }; this.groups.push(g); return g }
   async get(companyId: number, id: number) { return this.groups.find((g) => g.id === id && g.company_id === companyId) ?? null }
+  async listAll(companyId: number) { return this.groups.filter((g) => g.company_id === companyId) }
   async list(companyId: number, familyId: number) { return this.groups.filter((g) => g.company_id === companyId && g.family_id === familyId) }
   async update(companyId: number, id: number, patch: Partial<GroupRow>) { Object.assign((await this.get(companyId, id))!, patch) }
   async remove(_c: number, id: number) { this.groups = this.groups.filter((g) => g.id !== id); this.rows = this.rows.filter((r) => r.group_id !== id) }

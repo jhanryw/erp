@@ -14,6 +14,7 @@ import { formatCurrency, formatPercent } from '@/lib/utils/currency'
 import { WHOLESALE_STATUS_LABEL } from '@/services/wholesale/adminStatusLabels'
 import type { WholesaleAdminStatus } from '@/services/wholesale/adminStatus'
 import { DeleteProductButton } from './delete-product-button'
+import type { CommercialRow } from '@/services/wholesale/adminList'
 
 export interface ProductTableRow {
   id: number
@@ -31,29 +32,37 @@ export interface ProductTableRow {
   hasImage: boolean
   /** Produto composto — sem estoque próprio. */
   isKit?: boolean
+  /** Linha de kit comercial: reúne os registros internos de todas as cores. */
+  kit?: CommercialRow
 }
 
 type BulkChanges = { wholesale_enabled?: boolean; wholesale_price_percent?: number }
 
-export function ProductsTable({ rows, total }: { rows: ProductTableRow[]; total: number }) {
+export function ProductsTable({ rows, total, canManageKits = false }: { rows: ProductTableRow[]; total: number; canManageKits?: boolean }) {
   const router = useRouter()
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [busy, setBusy] = useState(false)
   const [pricing, setPricing] = useState(false)
   const [percent, setPercent] = useState('70')
 
-  const allSelected = rows.length > 0 && rows.every((r) => selected.has(r.id))
+  // Uma linha de kit comercial seleciona todos os registros internos dele.
+  const idsOf = (r: ProductTableRow) => r.kit?.memberIds ?? [r.id]
+  const isSelected = (r: ProductTableRow) => idsOf(r).every((id) => selected.has(id))
+  const allSelected = rows.length > 0 && rows.every(isSelected)
 
-  function toggle(id: number) {
+  function toggle(row: ProductTableRow) {
+    const remove = isSelected(row)
     setSelected((prev) => {
       const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
+      for (const id of idsOf(row)) {
+        if (remove) next.delete(id)
+        else next.add(id)
+      }
       return next
     })
   }
   function toggleAll() {
-    setSelected(allSelected ? new Set() : new Set(rows.map((r) => r.id)))
+    setSelected(allSelected ? new Set() : new Set(rows.flatMap(idsOf)))
   }
 
   async function run(changes: BulkChanges, confirmMessage: string, successMessage: (n: number) => string) {
@@ -155,12 +164,45 @@ export function ProductsTable({ rows, total }: { rows: ProductTableRow[]; total:
           </TableHeader>
           <TableBody>
             {rows.map((product) => {
+              const kit = product.kit
+              if (kit) {
+                const href = canManageKits ? `/produtos/familias/${kit.familyId}/kits/${kit.pieces}` : `/produtos?registros=tecnicos&q=${encodeURIComponent(product.name)}`
+                const ws = kit.wholesaleStatus ? WHOLESALE_STATUS_LABEL[kit.wholesaleStatus] : null
+                return (
+                  <TableRow key={`kit-${kit.familyId}-${kit.pieces}`}>
+                    <TableCell>
+                      <input type="checkbox" aria-label={`Selecionar ${product.name}`} checked={isSelected(product)} onChange={() => toggle(product)} className="accent-brand" />
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-3">
+                        <ProductThumb url={product.displayUrl} name={product.name} />
+                        <Link href={href} className="font-medium hover:underline">
+                          {product.name}
+                          <span className="ml-1.5 inline-block rounded bg-brand/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-brand align-middle">Kit {kit.pieces}</span>
+                        </Link>
+                      </div>
+                    </TableCell>
+                    <TableCell className="text-xs text-text-muted">{kit.memberIds.length} cores/composições</TableCell>
+                    <TableCell>{product.category ?? '—'}</TableCell>
+                    <TableCell>{product.supplier ?? '—'}</TableCell>
+                    <TableCell>{product.brand ?? '—'}</TableCell>
+                    <TableCell>—</TableCell>
+                    <TableCell>{kit.priceMin === kit.priceMax ? formatCurrency(kit.priceMin) : `${formatCurrency(kit.priceMin)} – ${formatCurrency(kit.priceMax)}`}</TableCell>
+                    <TableCell>—</TableCell>
+                    <TableCell><Badge variant={kit.anyActive ? 'default' : 'secondary'}>{kit.anyActive ? 'Ativo' : 'Inativo'}</Badge></TableCell>
+                    <TableCell>{ws ? <span title={ws.description}><Badge variant={ws.variant}>{ws.short}</Badge></span> : <Badge variant="secondary">Misto</Badge>}</TableCell>
+                    <TableCell className="text-right">
+                      <Link href={href}><Button variant="outline" size="sm">{canManageKits ? 'Administrar' : 'Ver'}</Button></Link>
+                    </TableCell>
+                  </TableRow>
+                )
+              }
               const status = WHOLESALE_STATUS_LABEL[product.wholesaleStatus]
               const enabled = product.wholesaleStatus !== 'disabled'
               return (
                 <TableRow key={product.id}>
                   <TableCell>
-                    <input type="checkbox" aria-label={`Selecionar ${product.name}`} checked={selected.has(product.id)} onChange={() => toggle(product.id)} className="accent-brand" />
+                    <input type="checkbox" aria-label={`Selecionar ${product.name}`} checked={selected.has(product.id)} onChange={() => toggle(product)} className="accent-brand" />
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-3">

@@ -14,14 +14,19 @@ export function CatalogListings({ rows, showFamily = false }: { rows: CatalogLis
   const [kind, setKind] = useState('')
   const [pieces, setPieces] = useState('')
 
+  // Kits de família entram como UM item por quantidade, não um por cor.
+  const groupKey = (r: CatalogListing) => (r.pieces > 1 && r.familyId != null ? `k:${r.familyId}:${r.pieces}` : String(r.productId))
   const visible = filterListings(rows, {
     familyId: family === '' ? null : family === 'none' ? 'none' : Number(family),
-    productId: product === '' ? null : Number(product),
+    productId: null,
     kind: (kind || null) as OfferKind | null,
     pieces: pieces === '' ? null : Number(pieces),
-  })
+  }).filter((r) => product === '' || groupKey(r) === product)
   const families = uniq(rows.map((r) => r.familyId)).map((id) => ({ id, name: rows.find((r) => r.familyId === id)!.familyName }))
-  const products = uniq(rows.map((r) => r.productId)).map((id) => ({ id, name: rows.find((r) => r.productId === id)!.productName }))
+  const products = uniq(rows.map(groupKey)).map((id) => {
+    const r = rows.find((x) => groupKey(x) === id)!
+    return { id, name: id.startsWith('k:') ? `Kit ${r.pieces} ${r.familyName}` : r.productName }
+  })
 
   const select = (label: string, value: string, set: (v: string) => void, all: string, options: Array<{ value: string; label: string }>) => (
     <select className="input-base sm:!w-auto" aria-label={label} value={value} onChange={(e) => set(e.target.value)}>
@@ -40,7 +45,7 @@ export function CatalogListings({ rows, showFamily = false }: { rows: CatalogLis
           <div className="flex flex-wrap gap-2 px-5 py-3">
             {showFamily && select('Filtrar por família', family, setFamily, 'Todas as famílias',
               families.map((f) => ({ value: f.id == null ? 'none' : String(f.id), label: f.name ?? 'Sem família' })))}
-            {select('Filtrar por produto ou kit', product, setProduct, 'Todos os produtos e kits', products.map((p) => ({ value: String(p.id), label: p.name })))}
+            {select('Filtrar por produto ou kit', product, setProduct, 'Todos os produtos e kits', products.map((p) => ({ value: p.id, label: p.name })))}
             {select('Filtrar por modalidade', kind, setKind, 'Todas as modalidades',
               uniq(rows.map((r) => r.kind)).map((k) => ({ value: k, label: OFFER_KIND_LABEL[k] })))}
             {select('Filtrar por quantidade de peças', pieces, setPieces, 'Qualquer quantidade',
@@ -61,7 +66,7 @@ export function CatalogListings({ rows, showFamily = false }: { rows: CatalogLis
                 {visible.map((r) => (
                   <tr key={r.id} className="border-t border-border">
                     <td className="px-5 py-2">
-                      <Link href={`/produtos/${r.productId}`} className="text-text-primary hover:underline">{r.productName}</Link>
+                      <Link href={r.pieces > 1 && r.familyId != null ? `/produtos/familias/${r.familyId}/kits/${r.pieces}` : `/produtos/${r.productId}`} className="text-text-primary hover:underline">{r.productName}</Link>
                       {r.variationLabel && <span className="ml-1 text-xs text-text-muted">{r.variationLabel}</span>}
                       <p className="text-xs text-text-muted">{r.provider} · {OFFER_KIND_LABEL[r.kind]} · {r.externalListingId ?? 'sem ID externo'} · {r.status}</p>
                     </td>
