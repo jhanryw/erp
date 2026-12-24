@@ -6,7 +6,7 @@ import { getUserProfile } from '@/lib/auth/getProfile'
 import { hasMinRole } from '@/types/roles'
 
 // Ações destrutivas exigem motivo preenchido
-const REASON_REQUIRED_ACTIONS = new Set(['cancel_sale', 'return_sale', 'exchange_sale'])
+const REASON_REQUIRED_ACTIONS = new Set(['cancel_sale', 'return_sale', 'exchange_sale', 'partial_cancel_sale'])
 
 const schema = z.object({
   email:           z.string().email(),

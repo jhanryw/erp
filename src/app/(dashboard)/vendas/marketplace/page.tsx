@@ -4,6 +4,7 @@ import { requirePageRole } from '@/lib/auth/requirePageRole'
 import { Card } from '@/components/ui/card'
 import { formatCurrency } from '@/lib/utils/currency'
 import { listChannelOrders } from '@/services/channels/channelOrders.service'
+import { loadSoldComponents } from '@/services/inventory/saleComponents'
 import { ReprocessOrderButton } from '@/components/channels/reprocess-order-button'
 
 const STATE_LABEL: Record<string, string> = {
@@ -25,6 +26,9 @@ export default async function MarketplaceOrdersPage({ searchParams }: { searchPa
   const profile = await requirePageRole('gerente')
   const state = FILTERS.includes(searchParams.estado as (typeof FILTERS)[number]) ? searchParams.estado! : null
   const orders = profile.company_id ? await listChannelOrders(profile.company_id, state) : []
+  const components = profile.company_id
+    ? await loadSoldComponents(profile.company_id, orders.flatMap((o) => (o.sale_id ? [o.sale_id] : [])))
+    : new Map<number, Map<number, string>>()
 
   return (
     <div className="space-y-6">
@@ -76,6 +80,9 @@ export default async function MarketplaceOrdersPage({ searchParams }: { searchPa
                     <span className={`rounded px-1.5 py-0.5 text-xs ${STATE_CLASS[o.processing_state] ?? 'bg-bg-overlay'}`}>{STATE_LABEL[o.processing_state] ?? o.processing_state}</span>
                     {o.attention_reason && <p className="mt-1 max-w-md text-xs text-warning">{o.attention_reason}</p>}
                     {o.sale_id && <Link href={`/vendas/${o.sale_id}`} className="mt-1 block text-xs text-brand hover:underline">Ver venda</Link>}
+                    {o.sale_id && [...(components.get(o.sale_id)?.values() ?? [])].map((text, i) => (
+                      <p key={i} className="mt-0.5 max-w-md text-xs text-text-muted">Componentes do kit: {text}</p>
+                    ))}
                   </td>
                   <td className="px-4 py-2 text-right tabular-nums">{o.gross_amount != null ? formatCurrency(o.gross_amount) : '—'}</td>
                   <td className="px-4 py-2 text-right tabular-nums">{o.marketplace_fees != null ? formatCurrency(o.marketplace_fees) : '—'}</td>

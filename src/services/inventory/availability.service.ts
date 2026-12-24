@@ -74,6 +74,8 @@ export interface KitComponentDetail {
 
 export interface KitCompositionDetail {
   kit_product_variation_id: number
+  /** 'mixed' = sortido: sem componentes fixos. */
+  composition_type?: 'static' | 'mixed'
   components: KitComponentDetail[]
   unit_cost: number
   available_main_store: number
@@ -289,6 +291,7 @@ export async function getKitCompositionDetails(
     const bottleneck = findBottleneck(components.map((c) => ({ ...c, available: c.available_online })))
     out.set(kitId, {
       kit_product_variation_id: kitId,
+      composition_type: 'static',
       components,
       unit_cost: computeKitUnitCost(components),
       available_main_store: computeKitAvailability(components.map((c) => ({ quantity: c.quantity, available: c.available_main_store }))),
@@ -297,7 +300,65 @@ export async function getKitCompositionDetails(
     })
   }
 
+  const mixed = await applyMixedKits(companyId, ids, out)
+  if (!mixed.ok) return mixed
+
   return success(out)
+}
+
+/**
+ * Kit sortido não tem componentes fixos: a disponibilidade vem da camada
+ * central (regras de cor) e o custo é uma ESTIMATIVA (média das cores
+ * candidatas × peças) — o custo real é o das cores escolhidas na venda.
+ */
+async function applyMixedKits(
+  companyId: number,
+  kitVariationIds: number[],
+  out: Map<number, KitCompositionDetail>,
+): Promise<ServiceOutcome<true>> {
+  const empty = kitVariationIds.filter((id) => (out.get(id)?.components.length ?? 0) === 0)
+  if (empty.length === 0) return success(true)
+  const admin = createAdminClient() as any
+
+  const { data: vars, error } = await admin.from('product_variations').select('id, product_id').in('id', empty)
+  if (error) return failure(error.message)
+  const rows = (vars ?? []) as Array<{ id: number; product_id: number }>
+  const { data: specs, error: specError } = await admin.from('kit_specs')
+    .select('product_id, pieces, family_id').eq('company_id', companyId).eq('composition_type', 'mixed')
+    .in('product_id', rows.map((r) => r.product_id))
+  // Migration ainda não aplicada → não existe sortido.
+  if (specError) return success(true)
+  const specByProduct = new Map(((specs ?? []) as Array<{ product_id: number; pieces: number; family_id: number }>).map((s) => [s.product_id, s]))
+  const mixedRows = rows.filter((r) => specByProduct.has(r.product_id))
+  if (mixedRows.length === 0) return success(true)
+
+  const [main, online] = await Promise.all([
+    getVariationAvailability(companyId, mixedRows.map((r) => r.id), 'main_store'),
+    getVariationAvailability(companyId, mixedRows.map((r) => r.id), 'online_priority'),
+  ])
+  if (!main.ok) return main
+  if (!online.ok) return online
+
+  const { data: members } = await admin.from('products').select('color_group_id, base_cost')
+    .eq('company_id', companyId).eq('active', true)
+    .in('color_group_id', [...new Set([...specByProduct.values()].map((s) => s.family_id))])
+  const costs = (members ?? []) as Array<{ color_group_id: number; base_cost: number }>
+
+  for (const row of mixedRows) {
+    const spec = specByProduct.get(row.product_id)!
+    const family = costs.filter((m) => m.color_group_id === spec.family_id)
+    const average = family.length ? family.reduce((sum, m) => sum + Number(m.base_cost ?? 0), 0) / family.length : 0
+    out.set(row.id, {
+      kit_product_variation_id: row.id,
+      composition_type: 'mixed',
+      components: [],
+      unit_cost: Math.round(average * spec.pieces * 100) / 100,
+      available_main_store: main.data.get(row.id)?.sellable_quantity ?? 0,
+      available_online: online.data.get(row.id)?.sellable_quantity ?? 0,
+      bottleneck_sku: null,
+    })
+  }
+  return success(true)
 }
 
 /** Custo autoritativo (cost_override ?? base_cost dos componentes) por kit. */
@@ -355,7 +416,9 @@ export async function getKitStockAnnotations(
  * VENDÁVEIS precisam ter a disponibilidade republicada?
  *   - a própria variação;
  *   - se for kit, seus componentes (foram eles que mudaram de saldo);
- *   - todo kit que usa qualquer uma das variações físicas envolvidas.
+ *   - todo kit que usa qualquer uma das variações físicas envolvidas;
+ *   - os sortidos da família (e, se o vendido for um sortido, todas as peças
+ *     da família, pois as cores consumidas só são conhecidas na venda).
  * Genérico — nenhum canal precisa saber o que é kit.
  */
 export async function getAffectedSellableVariationIds(
@@ -375,7 +438,10 @@ export async function getAffectedSellableVariationIds(
     for (const line of lines) physical.add(line.component_product_variation_id)
   }
 
-  const affected = new Set<number>([...ids, ...physical])
+  const family = await loadMixedKitDependents(companyId, ids, [...kits.data], physical)
+  if (!family.ok) return family
+
+  const affected = new Set<number>([...ids, ...physical, ...family.data])
   if (physical.size > 0) {
     const admin = createAdminClient()
     const { data, error } = await (admin as any)
@@ -391,6 +457,58 @@ export async function getAffectedSellableVariationIds(
   }
 
   return success([...affected].sort((a, b) => a - b))
+}
+
+/**
+ * Sortidos não aparecem em product_kit_components: a dependência é pela família.
+ * Acrescenta a `physical` as peças da família de um sortido vendido e devolve
+ * as variações dos sortidos das famílias envolvidas.
+ */
+async function loadMixedKitDependents(
+  companyId: number,
+  ids: number[],
+  kitIds: number[],
+  physical: Set<number>,
+): Promise<ServiceOutcome<number[]>> {
+  const admin = createAdminClient() as any
+  const { data: specRows, error: specError } = await admin.from('kit_specs')
+    .select('product_id, family_id').eq('company_id', companyId).eq('composition_type', 'mixed')
+  // Migration ainda não aplicada → não existe sortido.
+  if (specError) return success([])
+  const specs = (specRows ?? []) as Array<{ product_id: number; family_id: number }>
+  if (specs.length === 0) return success([])
+
+  const variationsOf = async (productIds: number[]) => {
+    const { data, error } = await admin.from('product_variations').select('id, product_id').in('product_id', productIds)
+    return { rows: (data ?? []) as Array<{ id: number; product_id: number }>, error }
+  }
+  const members = await admin.from('products').select('id, color_group_id')
+    .eq('company_id', companyId).in('color_group_id', [...new Set(specs.map((s) => s.family_id))])
+  if (members.error) return failure(members.error.message)
+  const memberRows = (members.data ?? []) as Array<{ id: number; color_group_id: number }>
+  const memberVariations = await variationsOf(memberRows.map((m) => m.id))
+  if (memberVariations.error) return failure(memberVariations.error.message)
+  const mixedVariations = await variationsOf(specs.map((s) => s.product_id))
+  if (mixedVariations.error) return failure(mixedVariations.error.message)
+
+  const familyOfProduct = new Map<number, number>([
+    ...memberRows.map((m) => [m.id, m.color_group_id] as const),
+    ...specs.map((s) => [s.product_id, s.family_id] as const),
+  ])
+  const familyOfVariation = new Map([...memberVariations.rows, ...mixedVariations.rows].map((v) => [v.id, familyOfProduct.get(v.product_id)!]))
+
+  const soldMixed = new Set(mixedVariations.rows.map((v) => v.id).filter((id) => kitIds.includes(id) && ids.includes(id)))
+  const touched = new Set<number>()
+  for (const id of soldMixed) {
+    for (const v of memberVariations.rows) {
+      if (familyOfVariation.get(v.id) === familyOfVariation.get(id)) physical.add(v.id)
+    }
+  }
+  for (const id of [...ids, ...physical]) {
+    const family = familyOfVariation.get(id)
+    if (family != null) touched.add(family)
+  }
+  return success(mixedVariations.rows.filter((v) => touched.has(familyOfVariation.get(v.id)!)).map((v) => v.id))
 }
 
 // ─── Fila de disponibilidade ──────────────────────────────────────────────────

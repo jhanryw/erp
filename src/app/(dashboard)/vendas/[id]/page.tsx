@@ -1,4 +1,5 @@
 import { createAdminClient } from '@/lib/supabase/admin'
+import { loadSoldComponents } from '@/services/inventory/saleComponents'
 import { requirePageRole } from '@/lib/auth/requirePageRole'
 import { logQueryError } from '@/lib/errors/pgResult'
 import { notFound } from 'next/navigation'
@@ -20,7 +21,10 @@ import { resolveFiscalDocumentType, describeFiscalDocumentTypeBlockReason } from
 import { resolveFocusResourceUrl } from '@/lib/fiscal/resolveFocusResourceUrl'
 import { validateCPF, maskCPF } from '@/lib/utils/cpf'
 import type { SaleStatus } from '@/types/database.types'
-import { ArrowRightLeft } from 'lucide-react'
+import { ArrowRightLeft, ScissorsLineDashed } from 'lucide-react'
+import { hasMinRole } from '@/types/roles'
+import { getSaleAdjustments, isPartialCancelAvailable } from '@/services/vendas.adjustments.service'
+import { SaleAdjustmentsCard } from './_components/sale-adjustments-card'
 import { ChannelOrderCard, type ChannelOrderSummary } from '@/components/channels/channel-order-card'
 
 export const dynamic = 'force-dynamic'
@@ -238,8 +242,12 @@ async function getSale(id: string, companyId: number) {
     }])
   )
 
+  // Kits: o que de fato saiu do estoque (snapshot da venda).
+  const soldComponents = (await loadSoldComponents(companyId, [sale.id])).get(sale.id)
+
   const saleItemsEnriched = (saleItems ?? []).map((item: any) => ({
     ...item,
+    components: soldComponents?.get(item.id) ?? null,
     product_variations: variationsById.get(item.product_variation_id) ?? null,
   }))
 
@@ -313,7 +321,16 @@ export default async function VendaDetalhePage({ params }: { params: { id: strin
 
   const isTerminal  = sale.status === 'cancelled' || sale.status === 'returned'
   const canReturn   = sale.status === 'delivered' || sale.status === 'paid'
-  const canExchange = canReturn && !isTerminal
+  // Cancelamento parcial (ajustes): histórico + regra "venda com ajuste não
+  // aceita cancelar/devolver/trocar a venda INTEIRA" (o banco também barra).
+  const [adjustmentData, partialCancelAvailable] = await Promise.all([
+    getSaleAdjustments(sale.id, profile.company_id!),
+    isPartialCancelAvailable(),
+  ])
+  const hasAdjustments = adjustmentData.adjustments.length > 0
+  const canManageAdjustments = hasMinRole(profile.role, 'gerente')
+
+  const canExchange = canReturn && !isTerminal && !hasAdjustments
   const currentStepIndex = STATUS_STEPS.indexOf(sale.status as SaleStatus)
 
   const isPickup = sale.shipment?.delivery_mode === 'pickup'
@@ -514,11 +531,19 @@ export default async function VendaDetalhePage({ params }: { params: { id: strin
               </Button>
             </Link>
           )}
+          {partialCancelAvailable && !isTerminal && !isMarketplaceSale && !sale.hasExchanges && (
+            <Link href={`/vendas/${sale.id}/cancelar-itens`}>
+              <Button variant="secondary" size="sm">
+                <ScissorsLineDashed className="w-3.5 h-3.5 mr-1.5" />
+                Cancelar itens
+              </Button>
+            </Link>
+          )}
           {/* Só mostra Devolução se não tiver trocas parciais — evita dupla devolução */}
-          {canReturn && !sale.hasExchanges && <ReturnButton saleId={sale.id} requiresAuth={requiresAuth} />}
+          {canReturn && !sale.hasExchanges && !hasAdjustments && <ReturnButton saleId={sale.id} requiresAuth={requiresAuth} />}
           {/* Venda de marketplace é cancelada pelo pedido no canal (webhook) — cancelar
               só no Qarvon deixaria o pedido ativo no Mercado Livre. */}
-          {!isTerminal && !isMarketplaceSale && <CancelSaleButton saleId={sale.id} requiresAuth={requiresAuth} />}
+          {!isTerminal && !isMarketplaceSale && !hasAdjustments && <CancelSaleButton saleId={sale.id} requiresAuth={requiresAuth} />}
         </div>
       </div>
 
@@ -589,6 +614,12 @@ export default async function VendaDetalhePage({ params }: { params: { id: strin
         </Card>
       )}
 
+      <SaleAdjustmentsCard
+        adjustments={adjustmentData.adjustments}
+        net={adjustmentData.net}
+        canManage={canManageAdjustments}
+      />
+
       {/* Items */}
       <Card>
         <CardHeader>
@@ -616,6 +647,7 @@ export default async function VendaDetalhePage({ params }: { params: { id: strin
                       {pv?.products?.name ?? '—'}
                     </span>
                     <span className="block text-xs text-text-muted font-mono">{pv?.sku_variation}</span>
+                    {item.components && <span className="mt-0.5 block text-xs text-text-secondary">Saiu do estoque: {item.components}</span>}
                   </TableCell>
                   <TableCell muted>{variation || 'Padrão'}</TableCell>
                   <TableCell align="right">{item.quantity}</TableCell>

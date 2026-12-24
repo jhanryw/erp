@@ -21,6 +21,7 @@ import { formatCurrency, formatPercent } from '@/lib/utils/currency'
 import { requirePageRole } from '@/lib/auth/requirePageRole'
 import { getKitCompositionDetails, type KitCompositionDetail } from '@/services/inventory/availability.service'
 import { KitCompositionPanel } from '@/components/produtos/kit-composition-panel'
+import { MixKitPanel } from '@/components/produtos/mix-kit-panel'
 import { ChannelListingsPanel } from '@/components/channels/channel-listings-panel'
 import { hasMinRole } from '@/types/roles'
 import { DeleteProductButton } from '../_components/delete-product-button'
@@ -326,7 +327,16 @@ export default async function ProdutoDetalhePage({
             <h2 className="text-lg font-semibold">Composição do kit</h2>
           </CardHeader>
           <div className="space-y-4 p-5">
-            {variations.map((v) => (
+            {[...kitCompositions.values()].some((k) => k.composition_type === 'mixed') ? (
+              <MixKitPanel
+                productId={product.id}
+                canEdit={hasMinRole(profile.role, 'gerente')}
+                variations={variations.map((v) => ({
+                  id: v.id,
+                  label: (v.product_variation_attributes ?? []).map((a) => a.variation_values?.value).filter(Boolean).join(' / ') || v.sku_variation,
+                }))}
+              />
+            ) : variations.map((v) => (
               <KitCompositionPanel
                 key={v.id}
                 variationId={v.id}

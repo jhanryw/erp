@@ -76,6 +76,16 @@ describe('middleware — rewrite por host do site de atacado', () => {
     expect(res.headers.get('location')).toContain('/login')
   })
 
+  it('6d. endpoint público do widget "Outras cores" passa sem sessão; o restante de /api/public/ NÃO', async () => {
+    vi.stubEnv('WHOLESALE_SITE_HOST', WHOLESALE_HOST)
+    const open = await callMiddleware(`https://${ERP_HOST}/api/public/familia?np=1`, ERP_HOST)
+    expect(open.status).not.toBe(307)
+    const script = await callMiddleware(`https://${ERP_HOST}/api/public/familia/widget.js`, ERP_HOST)
+    expect(script.status).not.toBe(307)
+    const other = await callMiddleware(`https://${ERP_HOST}/api/public/outra-coisa`, ERP_HOST)
+    expect(other.status).toBe(307)
+  })
+
   it('6c. domínio ERP, rota protegida COM sessão → passa (sem redirect, sem rewrite)', async () => {
     vi.stubEnv('WHOLESALE_SITE_HOST', WHOLESALE_HOST)
     getUserMock = vi.fn(async () => ({ data: { user: { id: 'staff-uuid' } } }))

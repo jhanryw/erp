@@ -8,10 +8,11 @@
 
 import { createAdminClient } from '@/lib/supabase/admin'
 import { invalidateWholesaleCompany } from '@/lib/wholesale/ttlCache'
+import { loadProductColors } from '@/services/catalog/productFamilies'
 
 type Admin = ReturnType<typeof createAdminClient>
 
-export interface ColorGroupMember { productId: number; name: string; active: boolean; wholesaleEnabled: boolean }
+export interface ColorGroupMember { productId: number; name: string; color: string | null; active: boolean; wholesaleEnabled: boolean }
 
 /** Erro de schema (tabela/coluna inexistente): a migration 202610091300 ainda não foi aplicada. */
 function isMissingSchema(error: { code?: string; message: string } | null): boolean {
@@ -19,8 +20,14 @@ function isMissingSchema(error: { code?: string; message: string } | null): bool
   return error.code === '42P01' || error.code === '42703' || error.code === 'PGRST204' || error.code === 'PGRST205' ||
     /does not exist|could not find|schema cache/i.test(error.message)
 }
-export interface ColorGroup { id: number; name: string; members: ColorGroupMember[] }
-export interface UngroupedProduct { id: number; name: string }
+export interface ColorGroup {
+  id: number
+  name: string
+  members: ColorGroupMember[]
+  /** Cores que aparecem em 2+ produtos do mesmo grupo (provável cadastro repetido) — só aviso, não bloqueia. */
+  duplicateColors: string[]
+}
+export interface UngroupedProduct { id: number; name: string; color?: string | null; wholesaleEnabled?: boolean; model?: string | null; category?: string | null }
 export interface ColorGroupSuggestion { baseName: string; products: UngroupedProduct[] }
 
 export type GroupResult<T = undefined> = ({ ok: true } & (T extends undefined ? object : { data: T })) | { ok: false; error: string; status: number }
@@ -47,7 +54,7 @@ export function buildSuggestions(products: Array<{ id: number; name: string; col
     if (!base) continue
     const key = norm(base)
     const entry = byBase.get(key) ?? { baseName: base, products: [] }
-    entry.products.push({ id: p.id, name: p.name })
+    entry.products.push({ id: p.id, name: p.name, color: p.color })
     byBase.set(key, entry)
   }
   return Array.from(byBase.values())
@@ -74,59 +81,45 @@ export async function listColorGroups(companyId: number): Promise<ColorGroupsOve
   if (groupError) throw new Error(`Falha ao listar grupos de cores: ${groupError.message}`)
 
   const { data: products, error: productError } = await (admin as any)
-    .from('products').select('id, name, active, wholesale_enabled, color_group_id').eq('company_id', companyId).order('name', { ascending: true }) as
-    { data: { id: number; name: string; active: boolean; wholesale_enabled: boolean; color_group_id: number | null }[] | null; error: { code?: string; message: string } | null }
+    .from('products').select('id, name, active, wholesale_enabled, color_group_id, product_kind, modelo, category_id').eq('company_id', companyId).order('name', { ascending: true }) as
+    { data: { id: number; name: string; active: boolean; wholesale_enabled: boolean; color_group_id: number | null; product_kind?: string; modelo?: string | null; category_id?: number | null }[] | null; error: { code?: string; message: string } | null }
   if (isMissingSchema(productError)) return { groups: [], ungrouped: [], suggestions: [], migrationPending: true }
   if (productError) throw new Error(`Falha ao listar produtos: ${productError.message}`)
 
-  const all = products ?? []
-  const groups: ColorGroup[] = (groupRows ?? []).map((g) => ({
-    id: g.id,
-    name: g.name,
-    members: all.filter((p) => p.color_group_id === g.id).map((p) => ({ productId: p.id, name: p.name, active: p.active, wholesaleEnabled: p.wholesale_enabled })),
-  }))
+  // Kits são ofertas comerciais, nunca membros de família.
+  const all = (products ?? []).filter((p) => p.product_kind !== 'kit')
 
-  // Membros inativos continuam listados no grupo (para poder removê-los); só candidatos ativos entram no seletor.
-  const ungroupedRows = all.filter((p) => p.color_group_id == null && p.wholesale_enabled && p.active)
-  const ungrouped = ungroupedRows.map((p) => ({ id: p.id, name: p.name }))
+  // Cor de cada produto (membros e candidatos), lida em lotes/páginas.
+  const colors = await loadProductColors(admin as any, all.filter((p) => p.active || p.color_group_id != null).map((p) => p.id))
 
-  // Cor de cada produto sem grupo (um único valor de "Cor" entre as variações).
-  const colors = await loadSingleColorByProduct(admin, ungroupedRows.map((p) => p.id))
+  const groups: ColorGroup[] = (groupRows ?? []).map((g) => {
+    const members = all.filter((p) => p.color_group_id === g.id)
+      .map((p) => ({ productId: p.id, name: p.name, color: colors.get(p.id) ?? null, active: p.active, wholesaleEnabled: p.wholesale_enabled }))
+    const seen = new Map<string, { label: string; n: number }>()
+    for (const m of members) {
+      if (!m.color) continue
+      const k = norm(m.color)
+      const e = seen.get(k) ?? { label: m.color, n: 0 }
+      e.n += 1
+      seen.set(k, e)
+    }
+    return { id: g.id, name: g.name, members, duplicateColors: [...seen.values()].filter((e) => e.n > 1).map((e) => e.label) }
+  })
+
+  // Candidatos = QUALQUER produto ativo sem grupo (o agrupamento vale para todos os canais, não só para o atacado).
+  // Membros inativos continuam listados no grupo (para poder removê-los).
+  const ungroupedRows = all.filter((p) => p.color_group_id == null && p.active)
+  const categoryIds = [...new Set(ungroupedRows.map((p) => p.category_id).filter((c): c is number => c != null))]
+  const categoryName = new Map<number, string>()
+  if (categoryIds.length > 0) {
+    const { data: categories } = await (admin as any).from('categories').select('id, name').in('id', categoryIds) as { data: { id: number; name: string }[] | null }
+    for (const c of categories ?? []) categoryName.set(c.id, c.name)
+  }
+  const ungrouped: UngroupedProduct[] = ungroupedRows.map((p) => ({ id: p.id, name: p.name, color: colors.get(p.id) ?? null, wholesaleEnabled: p.wholesale_enabled, model: p.modelo ?? null, category: categoryName.get(p.category_id ?? 0) ?? null }))
+
   const suggestions = buildSuggestions(ungroupedRows.map((p) => ({ id: p.id, name: p.name, color: colors.get(p.id) ?? null })))
 
   return { groups, ungrouped, suggestions, migrationPending: false }
-}
-
-async function loadSingleColorByProduct(admin: Admin, productIds: number[]): Promise<Map<number, string>> {
-  const result = new Map<number, string>()
-  if (productIds.length === 0) return result
-  const colorsByProduct = new Map<number, Set<string>>()
-
-  for (let i = 0; i < productIds.length; i += 100) {
-    const chunk = productIds.slice(i, i + 100)
-    const { data: variations } = await (admin as any).from('product_variations').select('id, product_id').in('product_id', chunk).eq('active', true) as { data: { id: number; product_id: number }[] | null }
-    const variationIds = (variations ?? []).map((v) => v.id)
-    if (variationIds.length === 0) continue
-    const productOf = new Map((variations ?? []).map((v) => [v.id, v.product_id]))
-
-    const { data: attrs } = await (admin as any)
-      .from('product_variation_attributes')
-      .select('product_variation_id, variation_types:variation_type_id(name), variation_values:variation_value_id(value)')
-      .in('product_variation_id', variationIds) as { data: any[] | null }
-
-    for (const a of attrs ?? []) {
-      const type = (Array.isArray(a.variation_types) ? a.variation_types[0] : a.variation_types)?.name
-      const value = (Array.isArray(a.variation_values) ? a.variation_values[0] : a.variation_values)?.value
-      if (!type || !value || norm(type) !== 'cor') continue
-      const pid = productOf.get(a.product_variation_id)
-      if (pid == null) continue
-      const set = colorsByProduct.get(pid) ?? new Set<string>()
-      set.add(value)
-      colorsByProduct.set(pid, set)
-    }
-  }
-  for (const [pid, set] of colorsByProduct) if (set.size === 1) result.set(pid, [...set][0])
-  return result
 }
 
 async function productsAreEligible(admin: Admin, companyId: number, productIds: number[], groupId: number | null): Promise<GroupResult> {
@@ -190,6 +183,12 @@ export async function deleteColorGroup(companyId: number, groupId: number): Prom
   const admin = createAdminClient()
   const { data: group } = await (admin as any).from('product_color_groups').select('id').eq('company_id', companyId).eq('id', groupId).maybeSingle() as { data: { id: number } | null }
   if (!group) return { ok: false, error: 'Grupo não encontrado.', status: 404 }
+
+  // Família com kits não é apagada (o banco também impede): desfazer os vínculos deixaria os kits sem origem.
+  const kits = await (admin as any).from('kit_specs').select('product_id', { count: 'exact', head: true }).eq('company_id', companyId).eq('family_id', groupId) as { count: number | null; error: unknown }
+  if (!kits.error && (kits.count ?? 0) > 0) {
+    return { ok: false, error: `Esta família tem ${kits.count} kit(s) vinculado(s) e não pode ser excluída.`, status: 409 }
+  }
 
   await (admin as any).from('products').update({ color_group_id: null }).eq('company_id', companyId).eq('color_group_id', groupId)
   const { error } = await (admin as any).from('product_color_groups').delete().eq('company_id', companyId).eq('id', groupId)

@@ -141,6 +141,10 @@ export interface NuvemshopProductResponse {
   name:     Record<string, string>
   variants: NuvemshopRemoteVariant[]
   images?:  NuvemshopRemoteImage[]
+  /** URL pública da página do produto na loja (a API devolve; só leitura). */
+  canonical_url?: string
+  /** `false` = oculto na loja. Ausente em respostas antigas. */
+  published?: boolean
 }
 
 /** Imagem por URL pública: a Nuvemshop baixa o arquivo (`src`). position 1 = principal. */

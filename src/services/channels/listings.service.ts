@@ -121,6 +121,9 @@ export interface ListingRow {
   /** Reconciliação periódica canal → Qarvon (202609271000). */
   last_reconciled_at?: string | null
   last_reconcile_error?: string | null
+  /** Teto opcional da quantidade anunciada (202612231000). */
+  max_quantity?: number | null
+  stock_sync_pending?: boolean
   /** Carimbo de concorrência (trigger touch_updated_at). */
   updated_at?: string
 }
@@ -162,6 +165,8 @@ export interface ProductSource {
   brand: string | null
   model: string | null
   is_kit: boolean
+  /** Peças por kit (kits de família). */
+  kitPieces?: number | null
   variations: VariationSource[]
   /** Peso/dimensões do produto (PIM). Ausente = não cadastrado. */
   physical?: ProductShippingFields | null
@@ -255,6 +260,13 @@ export function resolveListingPrice(product: { base_price: number }, variation: 
 }
 
 /** Quantidade a enviar: vendável se habilitado manualmente; senão 0 (nunca negativo). */
+const PACK_ATTRIBUTE = 'PANTIES_NUMBER_BY_PACK'
+
+/** Teto opcional da oferta: nunca anuncia mais que isso (não reserva estoque). */
+export function capListingQuantity(quantity: number, maxQuantity: number | null | undefined): number {
+  return maxQuantity == null ? quantity : Math.min(quantity, Math.max(0, maxQuantity))
+}
+
 export function resolveListingQuantity(info: AvailabilityInfo | undefined): number {
   if (!info || !info.manual_enabled) return 0
   return Math.max(0, Math.floor(info.sellable_quantity))
@@ -448,6 +460,11 @@ async function publishOne(
 
   const attributes = mergeAttributes(input.commonAttributes, vInput.attributes)
   const filled = new Set(attributes.filter((a) => (a.value_id ?? '').toString().trim() || (a.value_name ?? '').toString().trim()).map((a) => a.id))
+  // Kit: informa a quantidade de peças quando a categoria pede (nunca inventa cor).
+  if (product.kitPieces && !filled.has(PACK_ATTRIBUTE) && (input.categoryId === 'MLB4954' || (input.requiredAttributeIds ?? []).some((a) => a.toUpperCase() === PACK_ATTRIBUTE))) {
+    attributes.push({ id: PACK_ATTRIBUTE, value_name: String(product.kitPieces) })
+    filled.add(PACK_ATTRIBUTE)
+  }
   const missing = (input.requiredAttributeIds ?? [])
     .map((id) => id.toUpperCase())
     .filter((id) => id !== 'SELLER_SKU' && !filled.has(id) && !(id === 'GTIN' && filled.has('EMPTY_GTIN_REASON')))
@@ -455,7 +472,9 @@ async function publishOne(
 
   const quantity = resolveListingQuantity(info)
   const productName = (input.familyName?.trim() || product.name)
-  const titleParts = [productName, variation.color, variation.size].filter(Boolean)
+  // Kit de cor única já traz a cor no nome.
+  const colorInName = product.is_kit && variation.color && productName.toLowerCase().includes(variation.color.toLowerCase())
+  const titleParts = [productName, colorInName ? null : variation.color, variation.size].filter(Boolean)
   const draft: ChannelListingDraft = {
     sellerSku: variation.sku,
     productName,
@@ -617,7 +636,7 @@ export async function syncListing(
   if (!product || !variation) throw new ListingError('not_found', 'Produto/variação do anúncio não encontrado.')
 
   const info = (await d.availability(companyId, [row.product_variation_id])).get(row.product_variation_id)
-  const quantity = product.active && variation.active ? resolveListingQuantity(info) : 0
+  const quantity = capListingQuantity(product.active && variation.active ? resolveListingQuantity(info) : 0, row.max_quantity)
   const warnings: string[] = []
 
   try {
@@ -680,6 +699,15 @@ export async function pauseListing(companyId: number, listingId: number, deps?: 
   const snap = await d.adapterFor(ctx).pauseListing(refOf(row))
   await d.repo.update(companyId, listingId, { ...snapshotPatch(row, snap, 'paused'), last_error: null })
   channelLog(ctx, 'paused', { listing_id: listingId, external_listing_id: row.external_listing_id })
+  return (await d.repo.get(companyId, listingId))!
+}
+
+/** Define o teto anunciado e reenvia a quantidade na próxima rodada do fan-out. */
+export async function setListingMaxQuantity(companyId: number, listingId: number, maxQuantity: number | null, deps?: ListingsServiceDeps): Promise<ListingRow> {
+  const d = resolveDeps(deps)
+  const row = await d.repo.get(companyId, listingId)
+  if (!row) throw new ListingError('not_found', 'Anúncio não encontrado.')
+  await d.repo.update(companyId, listingId, { max_quantity: maxQuantity, stock_sync_pending: true })
   return (await d.repo.get(companyId, listingId))!
 }
 
@@ -1082,6 +1110,8 @@ export interface ListingView {
     listing_type_id: string | null
     attributes: ChannelAttributeValue[]
   } | null
+  /** Teto anunciado desta oferta (null = sem teto). */
+  max_quantity?: number | null
 }
 
 export function toListingView(row: ListingRow): ListingView {
@@ -1115,6 +1145,7 @@ export function toListingView(row: ListingRow): ListingView {
     external_group_id: row.external_group_id,
     permalink: row.permalink,
     price: row.last_sent_price,
+    max_quantity: row.max_quantity ?? null,
     channel_price: row.channel_price,
     synced_quantity: row.synced_quantity,
     last_synced_at: row.last_synced_at,
@@ -1273,11 +1304,8 @@ function defaultAdapterFor(ctx: ChannelContext): ChannelAdapter {
   })
 }
 
-export const LISTING_COLUMNS = `id, company_id, integration_id, provider, product_id, product_variation_id, seller_sku, offer_key, listing_type_id,
-  external_listing_id, external_variant_id, external_product_id, external_group_id, external_ids,
-  external_category_id, external_status, external_sub_status, permalink, local_status, channel_price,
-  last_sent_price, synced_quantity, last_synced_at, last_error, publish_lease_until, metadata,
-  last_reconciled_at, last_reconcile_error, updated_at`
+// '*' em vez de lista fixa: colunas novas (max_quantity) não quebram a leitura antes da migration.
+export const LISTING_COLUMNS = '*'
 
 export function createSupabaseListingsRepo(): ListingsRepo {
   const admin = createAdminClient() as any
@@ -1325,6 +1353,12 @@ export function createSupabaseListingsRepo(): ListingsRepo {
   }
 }
 
+/** Peças por kit (só kits de família); ausência ou migration pendente → null. */
+async function loadKitPieces(admin: any, companyId: number, productId: number): Promise<number | null> {
+  const { data } = await admin.from('kit_specs').select('pieces').eq('company_id', companyId).eq('product_id', productId).maybeSingle()
+  return data?.pieces ?? null
+}
+
 export function createSupabaseListingSource(): ListingSourceLoader {
   const admin = createAdminClient() as any
   return {
@@ -1363,6 +1397,7 @@ export function createSupabaseListingSource(): ListingSourceLoader {
         brand: p.brands?.name ?? null,
         model: p.modelo && !['kit', 'sem_modelo'].includes(p.modelo) ? p.modelo : null,
         is_kit: p.product_kind === 'kit',
+        kitPieces: p.product_kind === 'kit' ? await loadKitPieces(admin, companyId, productId) : null,
         physical: pxErr || !px ? null : px,
         fiscal: pxErr || !px ? null : {
           ncm: px.ncm ?? null, cest: px.cest ?? null,

@@ -43,6 +43,8 @@ const PUBLIC_PATHS = [
                               // valendo tanto para o path real (/atacado/**, acessado direto no host
                               // administrativo) quanto para o path JÁ REESCRITO pelo rewrite por host
                               // abaixo (a checagem usa o pathname pós-rewrite).
+  '/api/public/familia',     // Widget "Outras cores" da Nuvemshop: leitura pública (cores/URLs/miniaturas já públicos na loja);
+                              // path exato do endpoint e do script — não liberar /api/public/ inteiro.
   '/api/wholesale/',         // APIs públicas somente-leitura do catálogo de atacado (produtos e
                               // cart/validate) — mesma razão acima. Não há rotas autenticadas aqui.
 ]

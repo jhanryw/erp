@@ -274,6 +274,34 @@ function PriceEditor({ offer, onClose, onSaved }: { offer: ChannelOfferView; onC
   )
 }
 
+/** Limite opcional da quantidade anunciada (protege contra venda simultânea de peças compartilhadas). */
+function QuantityCap({ offer, onSaved }: { offer: ChannelOfferView; onSaved: () => void }) {
+  const [value, setValue] = useState(offer.max_quantity == null ? '' : String(offer.max_quantity))
+  const [saving, setSaving] = useState(false)
+  const next = value.trim() === '' ? null : Number(value)
+  const valid = next === null || (Number.isInteger(next) && next >= 0)
+  async function save() {
+    setSaving(true)
+    try {
+      const res = await fetch(`/api/channels/listings/${offer.id}/limite`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ maxQuantity: next }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) { toast.error('Não foi possível salvar o limite', { description: json.error }); return }
+      toast.success('Limite salvo. Vale a partir da próxima sincronização.')
+      onSaved()
+    } finally { setSaving(false) }
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs text-text-muted">
+      <label className="flex items-center gap-1">Limite anunciado
+        <input className="input-base w-20" inputMode="numeric" placeholder="sem" value={value} onChange={(e) => setValue(e.target.value)} />
+      </label>
+      {next !== (offer.max_quantity ?? null) && <Button size="sm" variant="secondary" loading={saving} disabled={!valid} onClick={save}>Salvar limite</Button>}
+    </div>
+  )
+}
+
 // ─── Uma oferta (anúncio) da variação ────────────────────────────────────────
 
 const LISTING_TYPE_LABEL: Record<string, string> = { gold_special: 'Clássico', gold_pro: 'Premium' }
@@ -328,6 +356,7 @@ function OfferBlock({ offer: l, busy, canRepublish, onAction, onRepublish, onCha
           )}
         </p>
       )}
+      {l.external_listing_id && <QuantityCap offer={l} onSaved={onChanged} />}
       {l.metrics && (
         <p className="text-xs text-text-secondary">
           Vendas reais: {l.metrics.units} un em {l.metrics.orders} pedido(s) · bruto {formatCurrency(l.metrics.gross)} · tarifa {formatCurrency(l.metrics.fees)}

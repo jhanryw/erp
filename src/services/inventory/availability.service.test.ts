@@ -98,6 +98,25 @@ describe('getAffectedSellableVariationIds', () => {
     expect(r.ok && r.data).toEqual([2, 10, 11])
   })
 
+  it('sortido depende pela família: peça movimentada recalcula; sortido vendido alcança todas as cores', async () => {
+    const t = tables()
+    t.products.push(
+      { id: 300, company_id: COMPANY, product_kind: 'standard', active: true, color_group_id: 9 },
+      { id: 301, company_id: COMPANY, product_kind: 'standard', active: true, color_group_id: 9 },
+      { id: 302, company_id: COMPANY, product_kind: 'kit', active: true },
+    )
+    t.product_variations.push({ id: 30, product_id: 300, active: true }, { id: 31, product_id: 301, active: true }, { id: 32, product_id: 302, active: true })
+    t.kit_specs = [{ company_id: COMPANY, product_id: 302, family_id: 9, composition_type: 'mixed' }]
+    ;(createAdminClient as unknown as ReturnType<typeof vi.fn>).mockReturnValue(createFakeAdmin(t))
+
+    const moved = await getAffectedSellableVariationIds(COMPANY, [30])
+    expect(moved.ok && moved.data).toEqual([30, 32])
+    const sold = await getAffectedSellableVariationIds(COMPANY, [32])
+    expect(sold.ok && sold.data).toEqual([30, 31, 32])
+    const other = await getAffectedSellableVariationIds(OTHER, [30])
+    expect(other.ok && other.data).toEqual([30])
+  })
+
   it('kit vendido → kit + componentes + outros kits que dividem componente', async () => {
     const r = await getAffectedSellableVariationIds(COMPANY, [11])
     expect(r.ok && r.data).toEqual([2, 10, 11])

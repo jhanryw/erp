@@ -1,3 +1,4 @@
+import { hasMinRole } from '@/types/roles'
 import { Suspense } from 'react'
 import Link from 'next/link'
 import Image from 'next/image'
@@ -138,6 +139,7 @@ export default async function ProdutosPage({
       rows={rows} total={result.total} page={result.page} totalPages={result.totalPages}
       search={search} atacado={atacadoFilter} situacao={situacaoFilter}
       suppliers={suppliers} supplierId={supplierId}
+      canManageFamilies={!!profile && hasMinRole(profile.role, 'gerente')}
     />
   )
 }
@@ -145,7 +147,7 @@ export default async function ProdutosPage({
 // ─── Visão completa (admin/gerente) ────────────────────────────────────────────
 
 function ProdutosFullView({
-  rows, total, page, totalPages, search, atacado, situacao, suppliers, supplierId,
+  rows, total, page, totalPages, search, atacado, situacao, suppliers, supplierId, canManageFamilies,
 }: {
   rows: ProductTableRow[]
   total: number
@@ -156,6 +158,7 @@ function ProdutosFullView({
   situacao?: string
   suppliers: SupplierOption[]
   supplierId?: number
+  canManageFamilies: boolean
 }) {
   const filtered = Boolean(search || atacado || situacao || supplierId !== undefined)
   return (
@@ -170,6 +173,7 @@ function ProdutosFullView({
         <div className="flex items-center gap-2">
           <NuvemshopBulkButton />
           <Link href="/produtos/importar"><Button variant="outline">Importar</Button></Link>
+          {canManageFamilies && <Link href="/produtos/familias"><Button variant="outline">Famílias</Button></Link>}
           <Link href="/produtos/kits/novo"><Button variant="outline">Novo Kit</Button></Link>
           <Link href="/produtos/novo">
             <Button><Plus className="mr-2 h-4 w-4" />Novo Produto</Button>
