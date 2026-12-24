@@ -29,6 +29,9 @@ export interface StockFanoutDeps {
   setPending?: (listingId: number, pending: boolean) => Promise<void>
   syncQuantity?: (companyId: number, listingId: number) => Promise<void>
   listingsDeps?: ListingsServiceDeps
+  /** Variações (dentre as informadas) com mudança a partir de `since`. */
+  changedSince?: (variationIds: number[], since: string) => Promise<number[]>
+  env?: Record<string, string | undefined>
 }
 
 export interface StockFanoutResult {
@@ -55,8 +58,16 @@ export async function runStockChannelFanout(workerId: string, limit = 200, deps:
 
   if (avail.changedVariationIds.length > 0) {
     try {
-      await d.pushNuvemshop(avail.changedVariationIds)
-      result.nuvemshopPushed = avail.changedVariationIds.length
+      // Corte opcional: mudanças acumuladas antes dele recalculam disponibilidade
+      // e Mercado Livre, mas não são reenviadas à Nuvemshop.
+      const since = (deps.env ?? process.env).STOCK_FANOUT_NUVEMSHOP_SINCE?.trim()
+      let ids = avail.changedVariationIds
+      if (since) {
+        if (Number.isNaN(Date.parse(since))) throw new Error('STOCK_FANOUT_NUVEMSHOP_SINCE inválida (use ISO 8601); nada enviado.')
+        ids = await (deps.changedSince ?? defaultChangedSince)(ids, since)
+      }
+      if (ids.length) await d.pushNuvemshop(ids)
+      result.nuvemshopPushed = ids.length
     } catch (err) {
       result.errors.push(`nuvemshop: ${err instanceof Error ? err.message : 'erro'}`)
     }
@@ -80,6 +91,23 @@ async function defaultProcessAvailability(limit: number, workerId: string) {
   const res = await processStockAvailabilityChanges(limit, workerId)
   if (!res.ok) return { ok: false, changedVariationIds: [], error: res.error }
   return { ok: true, changedVariationIds: (res.data.changed_variation_ids ?? []).map(Number) }
+}
+
+async function defaultChangedSince(variationIds: number[], since: string): Promise<number[]> {
+  const admin = createAdminClient() as any
+  const found = new Set<number>()
+  for (let i = 0; i < variationIds.length; i += 100) {
+    const chunk = variationIds.slice(i, i + 100)
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await admin.from('stock_availability_changes')
+        .select('id, product_variation_id').in('product_variation_id', chunk).gte('created_at', since)
+        .order('id').range(from, from + 999)
+      if (error) throw new Error(error.message)
+      for (const r of data ?? []) found.add(Number(r.product_variation_id))
+      if ((data?.length ?? 0) < 1000) break
+    }
+  }
+  return variationIds.filter((id) => found.has(id))
 }
 
 async function defaultListPending(limit: number): Promise<PendingListing[]> {

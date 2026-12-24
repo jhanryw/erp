@@ -11,6 +11,7 @@
  * (MercadoLivreConnectionView) só tem metadados não sensíveis.
  */
 
+import { archiveForeignListings, createSupabaseAccountSwitchRepo, stampListingOwner, type AccountSwitchRepo } from '@/services/channels/accountSwitch.service'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { encryptSecret, decryptSecret } from '@/lib/security/secretCipher'
 import { getMercadoLivreConfig, isMercadoLivreConfigured, type MercadoLivreConfig } from '@/lib/integrations/mercadolivre/config'
@@ -94,6 +95,8 @@ export interface MercadoLivreServiceDeps {
   config?: MercadoLivreConfig
   fetchImpl?: FetchLike
   now?: () => Date
+  /** Isolamento dos anúncios na troca de conta (padrão: banco, junto do repo padrão). */
+  accountSwitch?: AccountSwitchRepo
 }
 
 function resolveDeps(deps: MercadoLivreServiceDeps = {}) {
@@ -103,6 +106,7 @@ function resolveDeps(deps: MercadoLivreServiceDeps = {}) {
     config: deps.config ?? getMercadoLivreConfig(),
     fetchImpl: deps.fetchImpl,
     now: deps.now ?? (() => new Date()),
+    accountSwitch: deps.accountSwitch ?? (deps.repo ? null : createSupabaseAccountSwitchRepo()),
   }
 }
 
@@ -148,7 +152,7 @@ export async function completeMercadoLivreOAuth(
   params: CallbackParams,
   deps?: MercadoLivreServiceDeps,
 ): Promise<{ integrationId: number; sellerId: string; reconnected: boolean; account: MercadoLivreAccountSettings }> {
-  const { repo, config, fetchImpl } = resolveDeps(deps)
+  const { repo, config, fetchImpl, accountSwitch } = resolveDeps(deps)
 
   try {
     if (params.error) {
@@ -179,6 +183,11 @@ export async function completeMercadoLivreOAuth(
 
     const access = encryptSecret(tokens.accessToken)
     const refresh = encryptSecret(tokens.refreshToken)
+    // Antes de trocar o token, registra de quem são os anúncios já publicados.
+    const before = await repo.getIntegration(session.companyId)
+    const previousSeller = before?.external_account_id ?? (before?.settings?.previous_external_account_id as string | undefined) ?? null
+    if (accountSwitch && before && previousSeller) await stampListingOwner(session.companyId, before.id, String(previousSeller), accountSwitch)
+
     let result: { integration_id: number; reconnected: boolean }
     try {
       result = await repo.upsertIntegration({
@@ -197,6 +206,15 @@ export async function completeMercadoLivreOAuth(
         throw new MercadoLivreError('account_conflict', 'Esta conta do Mercado Livre já está conectada a outra empresa.')
       }
       throw err
+    }
+
+    // Anúncios de outra conta são arquivados só aqui. Falha não desfaz a conexão (o bloqueio por Seller ID continua valendo).
+    if (accountSwitch) {
+      try {
+        await archiveForeignListings(session.companyId, result.integration_id, account.seller_id, accountSwitch)
+      } catch (err) {
+        console.error('[mercadolivre] falha ao arquivar anúncios da conta anterior', err instanceof Error ? err.message : 'erro')
+      }
     }
 
     logMercadoLivre('mercadolivre.oauth.completed', {

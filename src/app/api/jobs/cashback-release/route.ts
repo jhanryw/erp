@@ -5,7 +5,7 @@ import { brazilDate } from '@/lib/utils/date'
 export async function POST(request: Request) {
   // Proteger endpoint com CRON_SECRET
   const authHeader = request.headers.get('Authorization')
-  if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+  if (!process.env.CRON_SECRET || authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 

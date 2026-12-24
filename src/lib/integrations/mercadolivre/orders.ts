@@ -120,6 +120,29 @@ export async function fetchShipmentCosts(ctx: Ctx, shipmentId: string): Promise<
   return (await call<MlShipmentCosts>(ctx, `/shipments/${encodeURIComponent(shipmentId)}/costs`, undefined, { 'x-format-new': 'true' })).data
 }
 
+export interface OrderSearchPage {
+  total: number
+  results: Array<{ id: number | string; date_created?: string | null; last_updated?: string | null }>
+}
+
+/** Pedidos do vendedor atualizados no intervalo (recuperação sem webhook). */
+export async function searchOrders(ctx: Ctx, q: { sellerId: string; from: string; to: string; offset: number; limit: number; status?: 'cancelled' }): Promise<OrderSearchPage> {
+  const stamp = (iso: string) => iso.replace('Z', '-00:00')
+  const res = await call<{ results?: OrderSearchPage['results']; paging?: { total?: number } }>(ctx, '/orders/search', {
+    seller: q.sellerId,
+    ...(q.status ? { 'order.status': q.status } : {}),
+    'order.date_last_updated.from': stamp(q.from),
+    'order.date_last_updated.to': stamp(q.to),
+    sort: 'date_asc',
+    offset: String(q.offset),
+    limit: String(q.limit),
+  })
+  if (!Array.isArray(res.data?.results) || typeof res.data.paging?.total !== 'number') {
+    throw new Error('Resposta inesperada de /orders/search.')
+  }
+  return { total: res.data.paging.total, results: res.data.results }
+}
+
 /** Faturamento do pedido (liberação prevista). Só existe depois que o ML fatura — 404/vazio é normal. */
 export async function fetchBillingOrder(ctx: Ctx, orderId: string): Promise<MlBillingOrder | null> {
   try {

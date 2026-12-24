@@ -21,6 +21,7 @@
  * aqui o vínculo já existe e só é lido pelo id.
  */
 
+import { isForeignListing } from './accountIdentity'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { logMercadoLivre } from '@/lib/integrations/mercadolivre/log'
 import { isMercadoLivreError } from '@/lib/integrations/mercadolivre/errors'
@@ -223,7 +224,7 @@ export async function runPeriodicListingReconcile(
       continue
     }
     // Isolamento: só anúncios da conta conectada DESTA empresa.
-    const own = list.filter((r) => r.company_id === ctx.companyId && r.integration_id === ctx.integrationId)
+    const own = list.filter((r) => r.company_id === ctx.companyId && !isForeignListing(r, ctx))
     for (const r of list.filter((x) => !own.includes(x))) await fail(r, 'Anúncio pertence a uma conta do canal que não está mais conectada.')
     if (own.length === 0) continue
 

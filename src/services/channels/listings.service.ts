@@ -19,6 +19,7 @@
  *     republicação cega.
  */
 
+import { SELLER_ID_KEY, isForeignListing } from './accountIdentity'
 import { randomUUID } from 'node:crypto'
 import { createAdminClient } from '@/lib/supabase/admin'
 import {
@@ -572,7 +573,7 @@ async function publishOne(
     const snap = await adapter.publishListing(draft)
     snap.warnings = [...validationWarnings, ...snap.warnings]
     const warning = snap.warnings.length ? `aviso: ${snap.warnings.join(' | ')}` : null
-    const saved = await d.repo.complete(session.companyId, listingId, attemptId, snap, price, quantity, warning)
+    const saved = await d.repo.complete(session.companyId, listingId, attemptId, ownedBy(snap, ctx), price, quantity, warning)
     if (!saved) {
       // Lease perdido: o anúncio EXISTE no canal; a reconciliação vincula.
       channelLog(ctx, 'publish_failed', { listing_id: listingId, product_variation_id: pvid, external_listing_id: snap.externalListingId, reason: 'lease_lost' })
@@ -597,6 +598,11 @@ async function publishOne(
     })
     return fail((isMercadoLivreError(err) || isShopeeError(err)) && err.kind === 'reauth_required' ? 'needs_reauth' : 'channel_error', message, listingId)
   }
+}
+
+/** Grava junto do vínculo a conta que o criou. */
+function ownedBy(snap: ChannelListingSnapshot, ctx: ChannelContext): ChannelListingSnapshot {
+  return { ...snap, externalIds: { ...snap.externalIds, [SELLER_ID_KEY]: ctx.sellerId } }
 }
 
 // ─── Sincronização / pausa / ativação ────────────────────────────────────────
@@ -640,7 +646,7 @@ export async function syncListing(
   if (row.local_status === 'closed') return row
   const ctx = await d.resolveChannel(companyId, targetOf(row))
   assertPublishAllowed(ctx)
-  if (row.integration_id !== ctx.integrationId) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
+  if (isForeignListing(row, ctx)) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
   const adapter = d.adapterFor(ctx)
 
   const product = await d.source.loadProduct(companyId, row.product_id)
@@ -708,7 +714,7 @@ export async function pauseListing(companyId: number, listingId: number, deps?: 
   if (row.local_status === 'closed') throw new ListingError('validation_failed', 'Anúncio encerrado: não dá para pausar ou reativar.')
   const ctx = await d.resolveChannel(companyId, targetOf(row))
   assertPublishAllowed(ctx)
-  if (row.integration_id !== ctx.integrationId) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
+  if (isForeignListing(row, ctx)) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
   const snap = await d.adapterFor(ctx).pauseListing(refOf(row))
   await d.repo.update(companyId, listingId, { ...snapshotPatch(row, snap, 'paused'), last_error: null })
   channelLog(ctx, 'paused', { listing_id: listingId, external_listing_id: row.external_listing_id })
@@ -721,7 +727,7 @@ async function loadEditable(d: ReturnType<typeof resolveDeps>, companyId: number
   if (row.local_status === 'closed') throw new ListingError('validation_failed', 'Anúncio encerrado não pode mais ser alterado.')
   const ctx = await d.resolveChannel(companyId, targetOf(row))
   assertPublishAllowed(ctx)
-  if (row.integration_id !== ctx.integrationId) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
+  if (isForeignListing(row, ctx)) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
   return { row, ctx, adapter: d.adapterFor(ctx) }
 }
 
@@ -895,7 +901,7 @@ export async function updateListingPrice(
   const row = await loadPublished(d, companyId, listingId)
   const ctx = await d.resolveChannel(companyId, targetOf(row))
   assertPublishAllowed(ctx)
-  if (row.integration_id !== ctx.integrationId) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
+  if (isForeignListing(row, ctx)) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
   const previous = row.channel_price ?? row.last_sent_price
   const base = { at: new Date().toISOString(), previous: previous == null ? null : Number(previous), requested, user_id: userId, source: 'qarvon' as const }
 
@@ -1040,7 +1046,7 @@ export async function activateListing(companyId: number, listingId: number, deps
   if (row.local_status === 'closed') throw new ListingError('validation_failed', 'Anúncio encerrado: não dá para pausar ou reativar.')
   const ctx = await d.resolveChannel(companyId, targetOf(row))
   assertPublishAllowed(ctx)
-  if (row.integration_id !== ctx.integrationId) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
+  if (isForeignListing(row, ctx)) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
   const product = await d.source.loadProduct(companyId, row.product_id)
   const variation = product?.variations.find((v) => v.id === row.product_variation_id)
   if (!product || !variation || !product.active || !variation.active) {
@@ -1076,7 +1082,7 @@ export async function reconcileListing(companyId: number, listingId: number, dep
   }
 
   const ctx = await d.resolveChannel(companyId, targetOf(row))
-  if (row.integration_id !== ctx.integrationId) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
+  if (isForeignListing(row, ctx)) throw new ListingError('not_connected', 'Anúncio pertence a uma conta que não está mais conectada.')
   const found = await d.adapterFor(ctx).findListingsBySellerSku(row.seller_sku)
   const alreadyLinked = new Set((await d.repo.listByProduct(companyId, row.product_id)).map((r) => r.external_listing_id).filter(Boolean))
   let candidates = found.filter((s) => !alreadyLinked.has(s.externalListingId) && s.externalStatus !== 'closed')
@@ -1093,7 +1099,7 @@ export async function reconcileListing(companyId: number, listingId: number, dep
 
   if (candidates.length === 1) {
     const snap = candidates[0]
-    await d.repo.complete(companyId, listingId, null, snap, snap.price, snap.quantity, 'aviso: vinculado por reconciliação (SKU)')
+    await d.repo.complete(companyId, listingId, null, ownedBy(snap, ctx), snap.price, snap.quantity, 'aviso: vinculado por reconciliação (SKU)')
     // Oferta herdando com preço do item diferente do preço do Qarvon → o preço
     // foi alterado no canal: vira preço próprio externo (histórico registrado).
     if (row.channel_price == null && snap.price != null) {

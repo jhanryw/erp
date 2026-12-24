@@ -133,7 +133,7 @@ export async function listOffers(companyId: number, deps: CatalogOffersDeps = {}
       const c = family.candidates.find((x) => x.variationId === i.product_variation_id)
       const l = listings.find((x) => x.product_variation_id === i.product_variation_id && x.integration_id === g.integration_id && x.offer_key === offerKey)
       const published = Boolean(l?.external_listing_id)
-      const closed = l ? undefined : every.find((x) => x.local_status === 'closed' && x.product_variation_id === i.product_variation_id && x.integration_id === g.integration_id && x.offer_key === offerKey)
+      const closed = l ? undefined : every.find((x) => x.local_status === 'closed' && !x.metadata?.archived_account && x.product_variation_id === i.product_variation_id && x.integration_id === g.integration_id && x.offer_key === offerKey)
       const info = availability.get(i.product_variation_id)
       const available = info?.sellable_quantity ?? 0
       const expected = info?.manual_enabled === false ? 0 : capListingQuantity(available, published ? l!.max_quantity : config.max_quantity)

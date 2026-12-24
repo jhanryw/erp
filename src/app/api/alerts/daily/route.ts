@@ -7,7 +7,7 @@ import { getAlerts } from '@/lib/alerts/getAlerts'
 // prefixo /api/alerts/ inteiro); a segurança real é este Bearer check.
 export async function POST(request: Request) {
   const authHeader = request.headers.get('Authorization')
-  if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+  if (!process.env.CRON_SECRET || authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 

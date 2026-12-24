@@ -129,6 +129,20 @@ describe('callback', () => {
     await expect(completeMercadoLivreOAuth(A2, { code: 'TG-good-code', state, error: null }, deps())).rejects.toMatchObject({ kind: 'invalid_state' })
   })
 
+  it('troca de conta: carimba a anterior antes do token e arquiva os anúncios dela', async () => {
+    const rows = [{ id: 1, local_status: 'active', external_listing_id: 'MLB1', external_ids: {} as Record<string, unknown>, metadata: {} }]
+    const accountSwitch = {
+      listPublished: async () => rows,
+      update: async (_c: number, _id: number, patch: Record<string, unknown>) => { Object.assign(rows[0], patch) },
+    }
+    const first = await connect()
+    db.row(first.integrationId)!.external_account_id = '111' // conta anterior
+    const state = await start()
+    await completeMercadoLivreOAuth(A, { code: 'TG-good-code', state, error: null }, { ...deps(), accountSwitch })
+    expect(rows[0].external_ids.seller_id).toBe('111')
+    expect(rows[0].local_status).toBe('closed')
+  })
+
   it('10/21. reconexão atualiza a MESMA integração (sem duplicar)', async () => {
     const first = await connect()
     const second = await connect()

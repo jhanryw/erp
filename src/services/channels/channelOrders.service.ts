@@ -16,6 +16,7 @@
  * banco); o seller do pedido é conferido contra a conta conectada.
  */
 
+import { isForeignListing } from './accountIdentity'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { isMercadoLivreError } from '@/lib/integrations/mercadolivre/errors'
 import {
@@ -52,6 +53,7 @@ export interface ListingForMapping {
   external_variant_id: string | null
   external_product_id: string | null
   local_status: string
+  external_ids?: Record<string, unknown> | null
 }
 
 /**
@@ -225,14 +227,17 @@ export async function processMercadoLivreOrder(
     return { channelOrderId: null, action: 'ignored', code: 'seller_mismatch' }
   }
 
-  const listings = await d.repo.findListings(companyId, integrationId)
+  // Anúncio de outra conta nunca mapeia pedido da conta atual (nem por SKU).
+  const listings = (await d.repo.findListings(companyId, integrationId))
+    .filter((l) => !l.external_ids || !isForeignListing({ external_listing_id: l.external_listing_id, external_ids: l.external_ids },
+      { integrationId, sellerId: integ.external_account_id! }))
   const items = mapOrderItems(norm.items, listings)
   // Observável para auditoria: ofertas não identificadas exatamente e avisos de SKU.
   const warnings = items
     .filter((i) => i.listing_resolution !== 'exact' || (i.mapping_note ?? '').startsWith('aviso'))
     .map((i) => ({ external_item_id: i.external_item_id, external_variation_id: i.external_variation_id,
       external_user_product_id: i.external_user_product_id, seller_sku: i.seller_sku, listing_resolution: i.listing_resolution, note: i.mapping_note }))
-  const orderPayload = { ...norm.order, metadata: { listing_resolution_warnings: warnings } }
+  const orderPayload = { ...norm.order, metadata: { listing_resolution_warnings: warnings, seller_id: integ.external_account_id } }
   const up = await d.repo.upsertOrder(companyId, integrationId, 'mercadolivre', orderPayload, items)
   const coId = up.channel_order_id
   const operator = integ.created_by
@@ -328,7 +333,7 @@ export function createSupabaseChannelOrdersRepo(): ChannelOrdersRepo {
     },
     async findListings(companyId, integrationId) {
       const { data, error } = await admin.from('channel_listings')
-        .select('id, product_variation_id, seller_sku, external_listing_id, external_variant_id, external_product_id, local_status')
+        .select('id, product_variation_id, seller_sku, external_listing_id, external_variant_id, external_product_id, local_status, external_ids')
         .eq('company_id', companyId).eq('integration_id', integrationId).neq('local_status', 'closed')
       if (error) throw new Error(error.message)
       return data ?? []

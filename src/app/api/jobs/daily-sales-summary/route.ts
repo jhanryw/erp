@@ -11,7 +11,7 @@ const currency = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: '
 export async function POST(request: Request) {
   // Proteger endpoint com CRON_SECRET — mesmo padrão de /api/jobs/cashback-release
   const authHeader = request.headers.get('Authorization')
-  if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+  if (!process.env.CRON_SECRET || authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
