@@ -12,5 +12,5 @@ export async function PUT(request: NextRequest, { params }: { params: { id: stri
   const body = profileSchema.safeParse(await request.json().catch(() => null))
   if (!familyId || !body.success) return NextResponse.json({ error: 'Dados inválidos.' }, { status: 400 })
   const res = await saveProfile({ companyId: user.company_id, userId: user.id }, { familyId, ...body.data })
-  return res.ok ? NextResponse.json({ ok: true }) : NextResponse.json({ error: res.error }, { status: res.status })
+  return res.ok ? NextResponse.json({ ok: true, removed_rows: res.data.removedRows }) : NextResponse.json({ error: res.error }, { status: res.status })
 }

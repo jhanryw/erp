@@ -13,12 +13,13 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import type { ChannelAttributeValue } from '@/lib/channels/types'
 import {
   attributesForItem, buildCombinations, containsTerm, emptyConfig, familyNameFor, groupingState, partitionKeyOf,
-  picturesForItem, validateFamilyNames,
+  picturesForItem, validateFamilyNames, effectivePictureConfig, freezePublishedPictures,
   type GroupCandidate, type GroupConfig, type GroupingState, type GroupMode, type GroupModality, type GroupPhoto, type ItemState,
 } from '@/lib/channels/grouping'
 import { suggestAttributeValues, validatePictureUrls } from '@/lib/integrations/mercadolivre/listingPayload'
 import { checkConditionalAttributes, getCategoryAttributes, getCategoryDetails, type AttributeDefinition } from '@/lib/integrations/mercadolivre/catalog'
 import { detectSizeGrid } from '@/lib/integrations/mercadolivre/sizeCharts'
+import { rowBelongsToChart } from '@/lib/channels/sizeRows'
 import { resolveProductShippingDimensions } from '@/services/catalog/shippingDimensions'
 import { loadEntityPictures, type ProductPicture } from '@/services/catalog/productPictures'
 import { loadFamilyCatalog } from '@/services/catalog/familyCatalog.service'
@@ -135,8 +136,8 @@ function resolve(deps: ListingGroupsDeps) {
     groups: deps.groups ?? createSupabaseGroupsRepo(),
     loadFamily: deps.loadFamily ?? loadGroupFamily,
     loadPhotos: deps.loadPhotos ?? loadGroupPhotos,
-    loadCategory: deps.loadCategory ?? defaultLoadCategory,
-    conditionalRequired: deps.conditionalRequired ?? defaultConditionalRequired,
+    loadCategory: deps.loadCategory ?? loadOfferCategory,
+    conditionalRequired: deps.conditionalRequired ?? offerConditionalRequired,
   }
 }
 type Resolved = ReturnType<typeof resolve>
@@ -155,6 +156,11 @@ interface Prepared {
     productId: number; variationId: number; familyName: string; common: ChannelAttributeValue[]; specific: ChannelAttributeValue[]
     pictureUrls: string[]; price: number | null; requiredAttributeIds: string[]
   }>
+}
+
+/** A categoria exige a tabela de medidas? `requiredIds` = obrigatórios fixos + condicionais, em maiúsculas. */
+export function sizeGridRequired(categoryId: string, requiredIds: Set<string>, grid: { grid_attribute_id: string; row_attribute_id: string }): boolean {
+  return categoryId === 'MLB4954' || requiredIds.has(grid.grid_attribute_id) || requiredIds.has(grid.row_attribute_id)
 }
 
 async function prepare(companyId: number, groupId: number, d: Resolved): Promise<Prepared> {
@@ -220,7 +226,8 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
     const price = config.item_prices[String(row.product_variation_id)] ?? config.price
     const variation = source?.variations.find((v) => v.id === row.product_variation_id)
     const effectivePrice = price ?? variation?.price_override ?? source?.base_price ?? null
-    const pictures = picturesForItem(config, photos, { productId: row.product_id, variationId: row.product_variation_id, optionKey: row.option_key })
+    const pictureItem = { productId: row.product_id, variationId: row.product_variation_id, optionKey: row.option_key }
+    const pictures = picturesForItem(effectivePictureConfig(config, pictureItem, published), photos, pictureItem)
     const blockers: string[] = []
     const itemWarnings: string[] = []
 
@@ -255,7 +262,7 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
           }
           const ids = new Set(category.attributes.filter((a) => a.required || a.new_required).map((a) => a.id.toUpperCase()))
           for (const id of await d.conditionalRequired(ctx, config.category_id!, all)) ids.add(id.toUpperCase())
-          if (sizeGrid && (config.category_id === 'MLB4954' || ids.has(sizeGrid.grid_attribute_id) || ids.has(sizeGrid.row_attribute_id))) {
+          if (sizeGrid && sizeGridRequired(config.category_id!, ids, sizeGrid)) {
             ids.add(sizeGrid.grid_attribute_id)
             ids.add(sizeGrid.row_attribute_id)
           }
@@ -266,6 +273,14 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
           if (have.has('EMPTY_GTIN_REASON')) have.add('GTIN')
           const missingIds = requiredAttributeIds.filter((id) => !have.has(id))
           if (missingIds.length) blockers.push(`Atributos obrigatórios sem valor: ${missingIds.join(', ')}.`)
+          if (sizeGrid) {
+            const value = (id: string) => (all.find((a) => a.id === id)?.value_name ?? '').toString().trim()
+            const chartId = value(sizeGrid.grid_attribute_id)
+            const rowId = value(sizeGrid.row_attribute_id)
+            if (chartId && rowId && !rowBelongsToChart(rowId, chartId)) {
+              blockers.push(`A linha ${rowId} pertence a outra tabela de medidas (selecionada: ${chartId}). Escolha a linha deste tamanho novamente.`)
+            }
+          }
         }
 
         const duplicate = listings.find((l) => l.product_variation_id === row.product_variation_id && l.offer_key !== offerKey
@@ -377,11 +392,13 @@ export async function saveListingGroup(
 
   let id = groupId
   let existing: GroupItemRow[] = []
+  // Registro das fotos publicadas é só do servidor: o que vier do cliente é ignorado.
+  let groupConfig: GroupConfig = { ...input.config, published_pictures: undefined }
   if (id == null) {
     const ctx = await d.listings.resolveChannel(session.companyId)
     id = (await d.groups.create({
       company_id: session.companyId, integration_id: ctx.integrationId, provider: ctx.provider, family_id: input.familyId,
-      name: input.name, modality: input.modality, pieces: input.pieces, mode: input.mode, config: input.config,
+      name: input.name, modality: input.modality, pieces: input.pieces, mode: input.mode, config: groupConfig,
     }, session.userId)).id
   } else {
     const current = await d.groups.get(session.companyId, id)
@@ -399,7 +416,14 @@ export async function saveListingGroup(
         throw new ListingError('validation_failed', 'Combinações já publicadas não podem sair do agrupamento.')
       }
     }
-    await d.groups.update(session.companyId, id, { name: input.name, modality: input.modality, pieces: input.pieces, mode: input.mode, config: input.config })
+    const before: GroupConfig = { ...emptyConfig(), ...current.config }
+    // Parcialmente publicada: a edição vale para os rascunhos; as fotos dos publicados ficam registradas.
+    const hasDraft = [...wanted.keys()].some((v) => !published.some((i) => i.product_variation_id === v))
+    const frozen = published.length && hasDraft
+      ? freezePublishedPictures(before, published.map((i) => ({ variationId: i.product_variation_id, optionKey: i.option_key })))
+      : before
+    groupConfig = { ...groupConfig, published_pictures: frozen.published_pictures }
+    await d.groups.update(session.companyId, id, { name: input.name, modality: input.modality, pieces: input.pieces, mode: input.mode, config: groupConfig })
     const removed = existing.filter((i) => !wanted.has(i.product_variation_id)).map((i) => i.id)
     if (removed.length) await d.groups.removeItems(session.companyId, removed)
   }
@@ -491,6 +515,11 @@ export async function publishListingGroup(
       last_attempt_at: now,
     })
     results.push({ ...outcome, itemId: item.id })
+    // Publicado agora com a configuração atual: um registro antigo (anúncio encerrado) não vale mais.
+    if (ok && config.published_pictures?.[String(item.variationId)]) {
+      delete config.published_pictures[String(item.variationId)]
+      await d.groups.update(session.companyId, groupId, { config })
+    }
 
     consecutive = outcome.status === 'failed' && outcome.reason === 'channel_error' ? consecutive + 1 : 0
     if ((outcome.status === 'failed' && outcome.reason === 'needs_reauth') || consecutive >= 3) return { results, stopped: true }
@@ -581,14 +610,14 @@ export async function loadGroupPhotos(companyId: number, family: GroupFamily): P
   return out
 }
 
-async function defaultLoadCategory(ctx: ChannelContext, categoryId: string): Promise<GroupCategory> {
+export async function loadOfferCategory(ctx: ChannelContext, categoryId: string): Promise<GroupCategory> {
   const channel = { integrationId: ctx.integrationId, companyId: ctx.companyId }
   const [details, attributes] = await Promise.all([getCategoryDetails(channel, categoryId), getCategoryAttributes(channel, categoryId)])
   if (!details.listing_allowed || details.children_count > 0) throw new ListingError('missing_attributes', 'Escolha uma categoria final (folha) que aceite anúncios.')
   return { maxTitleLength: details.max_title_length ?? 60, attributes }
 }
 
-async function defaultConditionalRequired(ctx: ChannelContext, categoryId: string, attributes: ChannelAttributeValue[]): Promise<string[]> {
+export async function offerConditionalRequired(ctx: ChannelContext, categoryId: string, attributes: ChannelAttributeValue[]): Promise<string[]> {
   try {
     return await checkConditionalAttributes({ integrationId: ctx.integrationId, companyId: ctx.companyId }, categoryId, { attributes })
   } catch {

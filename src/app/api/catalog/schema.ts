@@ -7,6 +7,8 @@ const pictures = z.array(z.string().uuid()).max(12)
 export const profileSchema = z.object({
   pieces: z.number().int().min(0).max(100),
   channel: z.enum(['', 'mercadolivre']),
+  /** Os tamanhos enviados substituem; os demais do padrão são preservados. */
+  preserve_sizes: z.boolean().optional(),
   config: z.object({
     name: z.string().trim().max(120).nullish(),
     category_id: z.string().regex(/^[A-Z]{3}\d+$/).nullish(),

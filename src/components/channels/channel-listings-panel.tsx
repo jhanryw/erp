@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { formatCurrency } from '@/lib/utils/currency'
 import type { ChannelOfferView, ChannelProductOverview, ListingView } from '@/services/channels/listings.service'
+import { adaptToCategory } from '@/lib/channels/sizeRows'
 import type { ChartCellValue, ChartTemplate, ChartTemplateAttribute, SizeChart, SizeChartSummary } from '@/lib/integrations/mercadolivre/sizeCharts'
 import type { MercadoLivrePublishForm } from '@/services/channels/mercadolivreChannel'
 import type { AttributeDefinition, CategorySuggestion } from '@/lib/integrations/mercadolivre/catalog'
@@ -544,6 +545,9 @@ function PublishFlow({ overview, candidates, retryOffer, onCancel, onDone }: {
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   async function chooseCategory(s: CategorySuggestion) {
+    // Clicar de novo na categoria já carregada não apaga o que foi preenchido.
+    if (form && category?.category_id === s.category_id) return
+    const before = category
     setCategory(s)
     setLoadingForm(true)
     try {
@@ -551,6 +555,21 @@ function PublishFlow({ overview, candidates, retryOffer, onCancel, onDone }: {
       const json = await res.json()
       if (!res.ok) { toast.error(json.error); setCategory(null); return }
       const f = json as MercadoLivrePublishForm
+      // Troca real de categoria: leva o que é compatível e confirma o que seria descartado.
+      let carried: ReturnType<typeof adaptToCategory> | null = null
+      if (form && before) {
+        const gridId = form.size_grid?.grid_attribute_id
+        carried = adaptToCategory({
+          common_attributes: [...Object.values(common), ...(gridId && chart ? [{ id: gridId, value_name: chart.id }] : [])],
+          item_attributes: Object.fromEntries(Object.entries(perVariation).map(([k, v]) => [k, Object.values(v)])),
+        }, f, Boolean(s.domain_id) && s.domain_id === before.domain_id)
+        // A tabela é escolhida de novo neste formulário.
+        const lost = [...new Set([...carried.dropped, ...(chart ? ['tabela de medidas'] : [])])]
+        if (lost.length && !window.confirm(`Ao trocar para "${s.category_name}", estas configurações serão descartadas: ${lost.join(', ')}. Continuar?`)) {
+          setCategory(before)
+          return
+        }
+      }
       setForm(f)
       fetch(`/api/integrations/mercadolivre/listing-types?category_id=${s.category_id}`)
         .then((r) => r.json().then((j) => ({ ok: r.ok, j })))
@@ -570,6 +589,12 @@ function PublishFlow({ overview, candidates, retryOffer, onCancel, onDone }: {
       const pv: Record<number, Record<string, ChannelAttributeValue>> = {}
       for (const [vid, list] of Object.entries(f.suggestions.by_variation)) {
         pv[Number(vid)] = Object.fromEntries(list.map((a) => [a.id, a]))
+      }
+      if (carried) {
+        for (const a of carried.common_attributes) if (isCommon(a.id)) c[a.id] = a
+        for (const [vid, list] of Object.entries(carried.item_attributes)) {
+          pv[Number(vid)] = { ...(pv[Number(vid)] ?? {}), ...Object.fromEntries(list.map((a) => [a.id, a])) }
+        }
       }
       // Valores da tentativa anterior (se mesma categoria) têm prioridade sobre as sugestões.
       for (const cand of candidates) {

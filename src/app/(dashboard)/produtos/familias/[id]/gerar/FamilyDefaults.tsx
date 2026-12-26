@@ -17,6 +17,7 @@ import type { ChannelAttributeValue } from '@/lib/channels/types'
 import type { MercadoLivrePublishForm } from '@/services/channels/mercadolivreChannel'
 import type { CategorySuggestion } from '@/lib/integrations/mercadolivre/catalog'
 import { SizeChartPicker } from '../anunciar/SizeChartPicker'
+import { adaptToCategory, fillMissing } from '@/lib/channels/sizeRows'
 import { KitGallery } from '../kits/[pieces]/KitGallery'
 
 export type ProfileLevels = { family: CatalogProfile; byPieces: Record<number, CatalogProfile> }
@@ -55,6 +56,18 @@ export function FamilyDefaults({ familyId, familyName, levels, pieces, sizes, ph
       && (d.required || d.new_required || d.conditional_required || !d.hidden || ALWAYS.test(d.id))).slice(0, 40) : []
   const required = fields.filter((d) => d.required || d.new_required)
   const missing = required.filter((d) => !attributes.some((a) => a.id === d.id && (a.value_id || a.value_name)))
+
+  /** Mesma categoria: nada é apagado. Categoria nova: mantém o compatível e confirma o descarte. */
+  async function chooseCategory(s: CategorySuggestion) {
+    const suggested = s.suggested_attributes ?? []
+    if (s.category_id === draft.category_id) return set({ domain_id: s.domain_id ?? draft.domain_id, common_attributes: fillMissing(attributes, suggested) })
+    try {
+      const next = await apiJson<MercadoLivrePublishForm>(`/api/integrations/mercadolivre/categories/${s.category_id}`)
+      const { dropped, common_attributes, size_attributes } = adaptToCategory(draft, next, Boolean(s.domain_id) && s.domain_id === draft.domain_id)
+      if (dropped.length && !window.confirm(`Ao trocar para "${s.category_name}", estas configurações serão descartadas: ${dropped.join(', ')}. Continuar?`)) return
+      set({ category_id: s.category_id, domain_id: s.domain_id ?? null, common_attributes: fillMissing(common_attributes, suggested), size_attributes })
+    } catch (e) { toast.error(errorMessage(e)) }
+  }
 
   async function save() {
     // Num kit, grava só o que difere da família — o resto continua herdado.
@@ -97,7 +110,7 @@ export function FamilyDefaults({ familyId, familyName, levels, pieces, sizes, ph
       <div className="flex flex-wrap gap-2">
         {suggestions.map((s) => (
           <button key={s.category_id} type="button" className={`rounded-lg border px-3 py-1.5 text-xs ${draft.category_id === s.category_id ? 'border-brand text-brand' : 'border-border'}`}
-            onClick={() => set({ category_id: s.category_id, domain_id: s.domain_id ?? null, common_attributes: s.suggested_attributes ?? [], size_attributes: {} })}>{s.category_name} ({s.category_id})</button>
+            onClick={() => chooseCategory(s)}>{s.category_name} ({s.category_id})</button>
         ))}
       </div>
       {draft.category_id && <p className="text-xs text-text-muted">Categoria: {form ? form.category.path.map((p) => p.name).join(' › ') : draft.category_id}</p>}
@@ -111,7 +124,7 @@ export function FamilyDefaults({ familyId, familyName, levels, pieces, sizes, ph
         </>
       )}
       {form?.size_grid && (
-        <SizeChartPicker domainId={draft.domain_id ?? null} grid={form.size_grid} productName={familyName} sizes={sizes}
+        <SizeChartPicker key={`${level}-${draft.category_id}`} domainId={draft.domain_id ?? null} grid={form.size_grid} productName={familyName} sizes={sizes}
           commonAttributes={attributes} sizeAttributes={draft.size_attributes ?? {}} onChange={set} />
       )}
       <label className="block text-xs text-text-muted">Modelo de título — {'{kit} {familia} {composicao} {cor} {marca} {material} {tamanhos}'}

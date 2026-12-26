@@ -6,6 +6,7 @@
  *
  * `companyId`/`userId` vêm SEMPRE da sessão.
  */
+import { preserveOtherSizes } from '@/lib/channels/sizeRows'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { loadKitCompositions } from '@/services/inventory/availability.service'
 import { mergeProfiles, type CatalogProfile } from '@/lib/catalog/offerPlanner'
@@ -40,19 +41,27 @@ export async function loadProfiles(companyId: number, familyId: number, channel 
 /** Grava (substituindo as chaves enviadas) a configuração de um nível. */
 export async function saveProfile(
   session: { companyId: number; userId: string },
-  input: { familyId: number; pieces: number; channel: '' | 'mercadolivre'; config: CatalogProfile },
-): Promise<ServiceOutcome<true>> {
+  input: { familyId: number; pieces: number; channel: '' | 'mercadolivre'; config: CatalogProfile; preserve_sizes?: boolean },
+): Promise<ServiceOutcome<{ removedRows: number }>> {
   const admin = createAdminClient() as any
   const { data: family } = await admin.from('product_color_groups').select('id').eq('company_id', session.companyId).eq('id', input.familyId).maybeSingle()
   if (!family) return fail('Família não encontrada.', 404)
   const key = { company_id: session.companyId, family_id: input.familyId, pieces: input.pieces, channel: input.channel }
   const current = await admin.from('catalog_profiles').select('config').match(key).maybeSingle()
   if (current.error) return fail(missingTable(current.error) ? MIGRATION : current.error.message, 503)
+  const saved: CatalogProfile = current.data?.config ?? {}
+  let config = input.config
+  let removedRows = 0
+  if (input.preserve_sizes) {
+    const { removedRows: removed, ...merged } = preserveOtherSizes(saved, input.config)
+    config = { ...input.config, ...merged }
+    removedRows = removed.length
+  }
   const { error } = await admin.from('catalog_profiles').upsert(
-    { ...key, config: { ...(current.data?.config ?? {}), ...input.config }, updated_by: session.userId },
+    { ...key, config: { ...saved, ...config }, updated_by: session.userId },
     { onConflict: 'company_id,family_id,pieces,channel' },
   )
-  return error ? fail(error.message, 422) : ok(true)
+  return error ? fail(error.message, 422) : ok({ removedRows })
 }
 
 export interface CommercialVariation {

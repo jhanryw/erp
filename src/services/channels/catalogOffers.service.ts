@@ -9,15 +9,17 @@ import {
   applyPriceOperation, attributeText, mergeProfiles, planOffers, renderTemplate, LISTING_TYPES,
   type OfferSelection, type PlannedOffer, type PriceOperation,
 } from '@/lib/catalog/offerPlanner'
-import { emptyConfig, groupingState, partitionKeyOf, picturesForItem, type GroupAttribute, type GroupConfig, type GroupingState, type GroupModality, type ItemState } from '@/lib/channels/grouping'
+import { emptyConfig, groupingState, partitionKeyOf, picturesForItem, attributesForItem, effectivePictureConfig, freezePublishedPictures, type GroupAttribute, type GroupConfig, type GroupingState, type GroupModality, type ItemState } from '@/lib/channels/grouping'
 import { loadProfiles, type FamilyProfiles } from '@/services/catalog/catalogCommercial.service'
 import {
-  createSupabaseGroupsRepo, loadGroupFamily, loadGroupPhotos, publishListingGroup, saveListingGroup, deleteListingGroup,
-  type GroupRow, type ListingGroupsDeps,
+  createSupabaseGroupsRepo, loadGroupFamily, loadGroupPhotos, loadOfferCategory, offerConditionalRequired, publishListingGroup, sizeGridRequired, saveListingGroup, deleteListingGroup,
+  type GroupItemRow, type GroupRow, type ListingGroupsDeps,
 } from './listingGroups.service'
 import {
   ListingError, activateListing, capListingQuantity, closeListing, updateListingContent, normalizeOfferKey, pauseListing, resolveDeps, syncListing, updateListingPrice,
 } from './listings.service'
+import { detectSizeGrid, type SizeGridAttributes } from '@/lib/integrations/mercadolivre/sizeCharts'
+import { dropForeignRows, rowBelongsToChart, GRID_ID_ATTRIBUTE, GRID_ROW_ATTRIBUTE } from '@/lib/channels/sizeRows'
 
 export interface CatalogOffersDeps extends ListingGroupsDeps {
   loadProfiles?: (companyId: number, familyId: number) => Promise<FamilyProfiles>
@@ -28,6 +30,8 @@ const resolve = (deps: CatalogOffersDeps) => ({
   groups: deps.groups ?? createSupabaseGroupsRepo(),
   loadFamily: deps.loadFamily ?? loadGroupFamily,
   loadPhotos: deps.loadPhotos ?? loadGroupPhotos,
+  loadCategory: deps.loadCategory ?? loadOfferCategory,
+  conditionalRequired: deps.conditionalRequired ?? offerConditionalRequired,
   loadProfiles: deps.loadProfiles ?? (async (companyId: number, familyId: number) => {
     const res = await loadProfiles(companyId, familyId)
     if (!res.ok) throw new ListingError('channel_error', res.error)
@@ -196,7 +200,29 @@ export type BulkAction =
   | { type: 'replicate'; provider: 'shopee' | 'amazon' | 'tiktok_shop' }
   | { type: 'delete' }
 
-export interface BulkResult { groupId: number; name: string; target: string; ok: boolean; message: string; before?: number | null; after?: number | null }
+export interface BulkResult {
+  groupId: number; name: string; target: string; ok: boolean; message: string; before?: number | null; after?: number | null
+  /** Só em "aplicar padrões": o que aconteceu com a oferta e o que ainda falta de tabela de medidas. */
+  defaults?: { status: 'updated' | 'ignored'; missing: string | null; optional?: string | null }
+}
+
+/** O que falta de tabela/linha nos itens NÃO publicados. `foreign` (linha de outra tabela) sempre impede publicar. */
+function missingSizeChart(config: GroupConfig, grid: SizeGridAttributes, drafts: OfferItem[], rows: GroupItemRow[]): { text: string; foreign: boolean } | null {
+  if (!drafts.length) return null
+  const text = (list: GroupAttribute[] | undefined, id: string) => (list?.find((a) => a.id === id)?.value_name ?? '').toString().trim()
+  const chartId = text(config.common_attributes, grid.grid_attribute_id)
+  if (!chartId) return { text: 'sem tabela de medidas', foreign: false }
+  const sizes = new Set<string>()
+  let foreign = false
+  for (const item of drafts) {
+    const row = rows.find((r) => r.id === item.itemId)!
+    const rowId = text(config.item_attributes[String(row.product_variation_id)], grid.row_attribute_id)
+      || text(row.size_id == null ? undefined : config.size_attributes[String(row.size_id)], grid.row_attribute_id)
+    if (rowId && !rowBelongsToChart(rowId, chartId)) foreign = true
+    if (!rowId || !rowBelongsToChart(rowId, chartId)) sizes.add(item.size ?? item.sku)
+  }
+  return sizes.size ? { text: `sem linha da tabela para o(s) tamanho(s) ${[...sizes].join(', ')}`, foreign } : null
+}
 
 /**
  * Executa (ou, com preview, apenas descreve) uma operação em várias ofertas.
@@ -264,23 +290,38 @@ export async function runBulk(
       if (group.provider !== 'mercadolivre') { say(offer, 'oferta', false, 'Sem integração para este canal.'); continue }
       const profiles = await d.loadProfiles(session.companyId, group.family_id)
       const p = mergeProfiles(profiles.family, profiles.byPieces[group.pieces])
-      const next: GroupConfig = {
-        ...config,
-        common_pictures: p.common_pictures?.length ? p.common_pictures : config.common_pictures,
-        keep_own_pictures: p.common_pictures?.length ? true : config.keep_own_pictures,
-        option_pictures: { ...config.option_pictures, ...Object.fromEntries(Object.entries(p.option_pictures ?? {}).filter(([k, v]) => config.option_keys.includes(k) && v.length)) },
-      }
+      // A galeria do padrão por cima de uma configuração (a da oferta ou a efetiva de um publicado).
+      const withGallery = (c: GroupConfig): GroupConfig => ({
+        ...c,
+        common_pictures: p.common_pictures?.length ? p.common_pictures : c.common_pictures,
+        keep_own_pictures: p.common_pictures?.length ? true : c.keep_own_pictures,
+        option_pictures: { ...c.option_pictures, ...Object.fromEntries(Object.entries(p.option_pictures ?? {}).filter(([k, v]) => config.option_keys.includes(k) && v.length)) },
+      })
       const family = families.get(group.family_id) ?? await d.loadFamily(session.companyId, group.family_id)
       families.set(group.family_id, family)
       const photos = await d.loadPhotos(session.companyId, family)
       const rows = await d.groups.items(session.companyId, offer.id)
-      const urlsOf = (i: OfferItem) => {
+      const itemOf = (i: OfferItem) => {
         const row = rows.find((r) => r.id === i.itemId)!
-        return picturesForItem(next, photos, { productId: row.product_id, variationId: row.product_variation_id, optionKey: row.option_key }).map((x) => x.url)
+        return { productId: row.product_id, variationId: row.product_variation_id, optionKey: row.option_key }
       }
+      const gallery = (i: OfferItem) => withGallery(effectivePictureConfig(config, itemOf(i), i.listingId != null))
+      const urlsOf = (i: OfferItem) => picturesForItem(gallery(i), photos, itemOf(i)).map((x) => x.url)
       if (options.preview) { for (const i of targets) say(offer, i.sku, urlsOf(i).length > 0, `${urlsOf(i).length} foto(s)${i.listingId ? ' serão reenviadas ao canal' : ' no rascunho'}`); continue }
+      const base = published.length && drafts.length ? freezePublishedPictures(config, published.map(itemOf)) : config
+      const next = withGallery(base)
       await d.groups.update(session.companyId, offer.id, { config: next })
-      for (const i of published) await content(i, { pictureUrls: urlsOf(i) }, 'Fotos enviadas.')
+      const sent = { ...(next.published_pictures ?? {}) }
+      let changed = false
+      for (const i of published) {
+        await content(i, { pictureUrls: urlsOf(i) }, 'Fotos enviadas.')
+        const { variationId, optionKey } = itemOf(i)
+        if (!results[results.length - 1].ok || !sent[String(variationId)]) continue
+        const used = gallery(i)
+        sent[String(variationId)] = { common_pictures: used.common_pictures, option_pictures: used.option_pictures[optionKey] ?? [], keep_own_pictures: Boolean(used.keep_own_pictures) }
+        changed = true
+      }
+      if (changed) await d.groups.update(session.companyId, offer.id, { config: { ...next, published_pictures: sent } })
       if (drafts.length) say(offer, 'rascunhos', true, 'Galeria aplicada.')
     } else if (action.type === 'attributes') {
       const map = new Map([...config.common_attributes, ...action.attributes].map((a) => [a.id, a]))
@@ -315,28 +356,78 @@ export async function runBulk(
       // O preço geral da oferta deixa de valer: cada item passa a ter o seu (ou o do ERP).
       if (changed) await d.groups.update(session.companyId, offer.id, { config: { ...config, price: null, item_prices: nextPrices } })
     } else if (action.type === 'apply_defaults') {
-      if (published.length) { say(offer, 'oferta', false, 'Há anúncios publicados; padrões só se aplicam a rascunhos.'); continue }
-      if (group.provider !== 'mercadolivre') { say(offer, 'oferta', false, 'Padrões do Mercado Livre não se aplicam a este canal.'); continue }
-      const profiles = await d.loadProfiles(session.companyId, group.family_id)
-      const p = mergeProfiles(profiles.family, profiles.byPieces[group.pieces])
-      if (options.preview) { say(offer, 'oferta', true, 'Aplicar categoria, atributos, tabela de medidas e fotos padrão.'); continue }
-      await attempt(offer, 'oferta', async () => {
+      // A configuração da oferta só é usada ao publicar o que ainda não está no ar:
+      // anúncios publicados não são reenviados, alterados nem relidos por aqui.
+      const note = (r: { missing: string | null; optional: string | null }) =>
+        `${r.missing ? ` Continua ${r.missing}.` : ''}${r.optional ? ` Tabela opcional não preenchida (não impede publicar): ${r.optional}.` : ''}`
+      const ignore = (message: string, report = { missing: null as string | null, optional: null as string | null }, ok = true) =>
+        say(offer, 'oferta', ok, `Ignorada: ${message}${note(report)}`, { defaults: { status: 'ignored', ...report } })
+      if (group.provider !== 'mercadolivre') { ignore('padrões do Mercado Livre não se aplicam a este canal.', undefined, false); continue }
+      if (!drafts.length) { ignore('não há itens sem publicar.'); continue }
+      try {
+        const profiles = await d.loadProfiles(session.companyId, group.family_id)
+        const p = mergeProfiles(profiles.family, profiles.byPieces[group.pieces])
+        const rows = await d.groups.items(session.companyId, offer.id)
+        const categoryConflict = published.length > 0 && p.category_id && config.category_id && p.category_id !== config.category_id
+        const categoryId = categoryConflict ? config.category_id : p.category_id ?? config.category_id
+        let grid: SizeGridAttributes | null = { grid_attribute_id: GRID_ID_ATTRIBUTE, row_attribute_id: GRID_ROW_ATTRIBUTE }
+        let category: Awaited<ReturnType<typeof d.loadCategory>> | null = null
+        const channel = categoryId ? await d.listings.resolveChannel(session.companyId).catch(() => null) : null
+        if (categoryId && channel) {
+          try {
+            category = await d.loadCategory(channel, categoryId)
+            grid = detectSizeGrid(category.attributes)
+          } catch { /* sem a categoria não há como saber se a tabela é obrigatória */ }
+        }
+        // Obrigatória e ausente impede publicar; opcional é só informativo.
+        const reportFor = async (c: GroupConfig) => {
+          const found = grid ? missingSizeChart(c, grid, drafts, rows) : null
+          if (!found) return { missing: null, optional: null }
+          if (!category || !channel) return { missing: `${found.text} (obrigatoriedade não conferida no canal)`, optional: null }
+          const first = rows.find((r) => r.id === drafts[0].itemId)!
+          const { common, specific } = attributesForItem(c, { variationId: first.product_variation_id, optionKey: first.option_key, sizeId: first.size_id })
+          const ids = new Set(category.attributes.filter((a) => a.required || a.new_required).map((a) => a.id.toUpperCase()))
+          for (const id of await d.conditionalRequired(channel, categoryId!, [...common, ...specific])) ids.add(id.toUpperCase())
+          return found.foreign || sizeGridRequired(categoryId!, ids, grid!) ? { missing: found.text, optional: null } : { missing: null, optional: found.text }
+        }
+        if (categoryConflict) {
+          ignore(`o padrão usa a categoria ${p.category_id} e os anúncios publicados estão em ${config.category_id}.`, await reportFor(config), false)
+          continue
+        }
+
         const attributes = new Map([...config.common_attributes, ...(p.common_attributes ?? [])].map((a) => [a.id, a]))
+        const chartId = (attributes.get(grid?.grid_attribute_id ?? GRID_ID_ATTRIBUTE)?.value_name ?? '').toString().trim()
+        const merged = { ...config.size_attributes, ...(p.size_attributes ?? {}) }
         const description = p.description_template?.trim() ? renderTemplate(p.description_template, {
           kit: offer.pieces > 1 ? `Kit ${offer.pieces}` : '', qtd: String(offer.pieces), familia: offer.familyName,
           composicao: offer.modality === 'mixed' ? 'Sortido' : '', cor: new Set(offer.items.map((i) => i.option)).size === 1 && offer.modality !== 'mixed' ? offer.items[0]?.option ?? '' : '',
           marca: p.marca ?? attributeText(p, 'BRAND'), material: p.material ?? attributeText(p, 'MATERIAL'),
           tamanhos: [...new Set(offer.items.map((i) => i.size).filter(Boolean))].join(', '),
         }) : config.description
-        await d.groups.update(session.companyId, offer.id, { config: {
-          ...config, description, category_id: p.category_id ?? config.category_id, domain_id: p.domain_id ?? config.domain_id,
-          common_attributes: [...attributes.values()], size_attributes: { ...config.size_attributes, ...(p.size_attributes ?? {}) },
+        const base = published.length
+          ? freezePublishedPictures(config, published.map((i) => ({ variationId: i.variationId, optionKey: rows.find((r) => r.id === i.itemId)!.option_key })))
+          : config
+        const next: GroupConfig = {
+          ...base, description, category_id: categoryId, domain_id: p.domain_id ?? config.domain_id,
+          common_attributes: [...attributes.values()],
+          size_attributes: chartId ? dropForeignRows(merged, chartId, grid?.row_attribute_id).next : merged,
           common_pictures: p.common_pictures?.length ? p.common_pictures : config.common_pictures,
           keep_own_pictures: p.common_pictures?.length ? true : config.keep_own_pictures,
           option_pictures: { ...config.option_pictures, ...Object.fromEntries(Object.entries(p.option_pictures ?? {}).filter(([k, v]) => config.option_keys.includes(k) && v.length)) },
-        } })
-        return 'Padrões aplicados.'
-      })
+        }
+        // Valor diferente do que já foi publicado pode separar o agrupamento no canal.
+        const valueOf = (a: GroupAttribute | undefined) => `${a?.value_id ?? ''}|${a?.value_name ?? ''}`
+        const changed = published.length
+          ? config.common_attributes.filter((a) => valueOf(a) !== '|' && valueOf(a) !== valueOf(attributes.get(a.id))).map((a) => a.id)
+          : []
+        const report = await reportFor(next)
+        if (!options.preview) await d.groups.update(session.companyId, offer.id, { config: next })
+        say(offer, 'oferta', true, [
+          `${options.preview ? 'Será atualizada' : 'Atualizada'}: ${drafts.length} item(ns) sem publicar${published.length ? `; ${published.length} publicado(s) preservado(s)` : ''}.`,
+          changed.length ? `Atenção: ${changed.join(', ')} difere(m) do já publicado; o canal pode separar o agrupamento.` : '',
+          note(report).trim(),
+        ].filter(Boolean).join(' '), { defaults: { status: 'updated', ...report } })
+      } catch (err) { say(offer, 'oferta', false, err instanceof Error ? err.message : 'Falha.') }
     } else if (action.type === 'title' || action.type === 'description') {
       // O nome vale para a oferta inteira: com itens no ar, só muda onde o canal permite alterar o publicado.
       const live = offer.items.some((i) => i.listingId != null)
@@ -395,6 +486,8 @@ async function copyGroup(
   d: ReturnType<typeof resolve>, session: { companyId: number; userId: string }, source: GroupRow, patch: Partial<Omit<GroupRow, 'id'>>,
 ): Promise<void> {
   const { id: _id, ...row } = source
+  // Cópia nasce sem anúncios: não leva o registro do que a origem publicou.
+  if (patch.config) patch = { ...patch, config: { ...patch.config, published_pictures: undefined } }
   const items = await d.groups.items(session.companyId, source.id)
   const created = await d.groups.create({ ...row, company_id: session.companyId, ...patch } as Omit<GroupRow, 'id'>, session.userId)
   await d.groups.addItems(session.companyId, created.id, items.map(({ product_id, product_variation_id, option_key, size_id }) => ({ product_id, product_variation_id, option_key, size_id })))

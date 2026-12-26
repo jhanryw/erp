@@ -3,6 +3,8 @@ import {
   deleteListingGroup, getListingGroup, publishListingGroup, saveListingGroup, verifyListingGroup,
   type GroupItemRow, type GroupRow, type GroupsRepo, type ListingGroupsDeps, type NewGroupItem,
 } from './listingGroups.service'
+import { runBulk, type CatalogOffersDeps } from './catalogOffers.service'
+import type { CatalogProfile } from '@/lib/catalog/offerPlanner'
 import { ListingError, syncListing, type AvailabilityInfo, type ChannelContext, type ProductSource } from './listings.service'
 import { MemoryRepo } from './memoryListingsRepo.testutil'
 import { createMercadoLivreAdapter } from '@/lib/integrations/mercadolivre/adapter'
@@ -10,7 +12,7 @@ import { setMercadoLivreLogSink } from '@/lib/integrations/mercadolivre/log'
 import { FakeMlDb, TEST_CONFIG, setTestCipherEnv } from '@/lib/integrations/mercadolivre/fakeMercadoLivre.testutil'
 import { FakeMlMarket } from '@/lib/integrations/mercadolivre/fakeMlMarket.testutil'
 import { normalizeAttribute } from '@/lib/integrations/mercadolivre/catalog'
-import { emptyConfig, type GroupCandidate, type GroupConfig, type GroupModality, type GroupPhoto } from '@/lib/channels/grouping'
+import { emptyConfig, itemReadiness, type GroupCandidate, type GroupConfig, type GroupModality, type GroupPhoto } from '@/lib/channels/grouping'
 
 beforeAll(() => setTestCipherEnv())
 
@@ -288,6 +290,16 @@ describe('proteções antes de publicar', () => {
     expect(rows.sort()).toEqual(['5001:2', '5001:3'])
   })
 
+  it('erro da última tentativa é histórico: com a configuração corrigida a oferta está apta', async () => {
+    const id = await save(config({ option_keys: ['c0'] }))
+    await groups.patchItem(COMPANY, groups.rows[0].id, { last_error: 'Atributos obrigatórios sem valor: SIZE_GRID_ID.' })
+    const [item] = (await view(id)).items
+    expect(item).toMatchObject({ state: 'failed', blockers: [], error: 'Atributos obrigatórios sem valor: SIZE_GRID_ID.' })
+    expect(itemReadiness(item, false)).toBe('ready')
+    expect(itemReadiness({ ...item, blockers: ['Sem estoque'] }, false)).toBe('blocked')
+    expect(itemReadiness(item, true)).toBe('blocked')
+  })
+
   it('atributo obrigatório ausente e anúncio duplicado são apontados na pré-visualização', async () => {
     const first = await save(config({ option_keys: ['c0'] }))
     await publish(first)
@@ -376,5 +388,115 @@ describe('falha parcial, retentativa e conferência', () => {
     await save(config({ option_keys: ['c0', 'c1'], family_name: 'Nome Novo' }), {}, id)
     const v = await view(id)
     expect(v.items.filter((i) => i.state === 'pending').every((i) => i.blockers.join(' ').includes('mesmo nome'))).toBe(true)
+  })
+})
+
+describe('aplicar padrões da família', () => {
+  const grid = { id: 'SIZE_GRID_ID', value_name: '5001' }
+  const rows = (a: string, b?: string) => ({
+    '1': [{ id: 'SIZE', value_name: 'M' }, { id: 'SIZE_GRID_ROW_ID', value_name: a }],
+    '2': [{ id: 'SIZE', value_name: 'G' }, ...(b ? [{ id: 'SIZE_GRID_ROW_ID', value_name: b }] : [])],
+  })
+  const profile = (over: Partial<CatalogProfile> = {}): CatalogProfile => ({ common_attributes: [grid], size_attributes: rows('5001:2', '5001:3'), ...over })
+  const apply = (id: number, p: CatalogProfile, preview = false) => runBulk(session, [id], { type: 'apply_defaults' }, { preview },
+    { ...deps(), loadProfiles: async () => ({ family: p, byPieces: {}, available: true }) } as CatalogOffersDeps)
+  const partial = async () => {
+    api.requireSizeGrid = true
+    const id = await save(config({ common_attributes: [...config().common_attributes, grid], size_attributes: rows('5001:2') }))
+    await publish(id)
+    expect(posts()).toHaveLength(6)
+    return id
+  }
+
+  it('oferta parcialmente publicada: completa o que falta sem tocar no publicado', async () => {
+    const id = await partial()
+    const listed = structuredClone(listings.rows.filter((r) => r.external_listing_id))
+    const writes = () => api.calls.filter((c) => c.method !== 'GET' && !c.url.includes('oauth')).length
+    const before = writes()
+    const [result] = await apply(id, profile())
+    expect(result).toMatchObject({ ok: true, defaults: { status: 'updated', missing: null, optional: null } })
+    expect(result.message).toContain('6 publicado(s) preservado(s)')
+    expect(writes()).toBe(before)
+    expect(listings.rows.filter((r) => r.external_listing_id)).toEqual(listed)
+    await publish(id)
+    expect(posts()).toHaveLength(12)
+    expect((await view(id)).partitions[0].published).toBe(12)
+  })
+
+  it('pré-visualização não grava e aponta o tamanho sem linha', async () => {
+    const id = await partial()
+    const stored = structuredClone(groups.groups[0].config)
+    const [result] = await apply(id, profile({ size_attributes: rows('5001:2') }), true)
+    expect(result.defaults).toEqual({ status: 'updated', missing: 'sem linha da tabela para o(s) tamanho(s) G/GG', optional: null })
+    expect(groups.groups[0].config).toEqual(stored)
+  })
+
+  it('tudo publicado, ou categoria diferente da publicada: ignorada sem alterar', async () => {
+    const id = await partial()
+    const stored = structuredClone(groups.groups[0].config)
+    const [conflict] = await apply(id, profile({ category_id: 'MLB9999' }))
+    expect(conflict).toMatchObject({ ok: false, defaults: { status: 'ignored' } })
+    expect(groups.groups[0].config).toEqual(stored)
+    await apply(id, profile()); await publish(id)
+    const [done] = await apply(id, profile())
+    expect(done).toMatchObject({ ok: true, defaults: { status: 'ignored', missing: null } })
+  })
+
+  it('trocar a tabela nunca deixa linha da anterior, e a pré-validação bloqueia se sobrar', async () => {
+    api.requireSizeGrid = true
+    const id = await save(config({ common_attributes: [...config().common_attributes, grid], size_attributes: rows('5001:2', '5001:3') }))
+    const [result] = await apply(id, { common_attributes: [{ id: 'SIZE_GRID_ID', value_name: '6000' }] })
+    expect(result.defaults?.missing).toContain('P/M, G/GG')
+    expect(groups.groups[0].config.size_attributes['1']).toEqual([{ id: 'SIZE', value_name: 'M' }])
+
+    groups.groups[0].config.size_attributes = rows('5001:2', '5001:3')
+    expect((await view(id)).items[0].blockers.join(' ')).toContain('pertence a outra tabela')
+    await publish(id)
+    expect(posts()).toHaveLength(0)
+  })
+
+  it('fotos efetivas dos publicados não mudam com os padrões nem com a edição dos rascunhos', async () => {
+    const id = await partial()
+    photos.push({ publicId: 'nova', url: url('nova'), kind: 'kit', productId: 300, variationId: null, optionKey: 'kit300', label: 'nova' })
+    const urls = async () => (await view(id)).items.map((i) => [i.state, i.pictures.map((p) => p.url)] as const)
+    const before = (await urls()).filter(([s]) => s === 'published')
+    await apply(id, profile({ common_pictures: ['nova'] }))
+    const after = await urls()
+    expect(after.filter(([s]) => s === 'published')).toEqual(before)
+    expect(after.filter(([s]) => s !== 'published').every(([, u]) => u.includes(url('nova')))).toBe(true)
+
+    // edição pela tela da oferta: também não alcança o publicado, e o cliente não grava o registro
+    const stored = groups.groups[0].config
+    await save({ ...stored, common_pictures: ['p101'], published_pictures: {} }, {}, id)
+    expect((await urls()).filter(([s]) => s === 'published')).toEqual(before)
+
+    // "Fotos" sem galeria no padrão reenvia a configuração publicada, não a dos rascunhos
+    const sentFrom = api.calls.length
+    await runBulk(session, [id], { type: 'pictures' }, {}, { ...deps(), loadProfiles: async () => ({ family: {}, byPieces: {}, available: true }) } as CatalogOffersDeps)
+    const bodies = api.calls.slice(sentFrom).filter((c) => c.method === 'PUT').map((c) => c.body ?? '')
+    expect(bodies).toHaveLength(6)
+    expect(bodies.some((b) => b.includes('nova'))).toBe(false)
+    expect(bodies.filter((b) => b.includes('p101'))).toHaveLength(1) // só o anúncio da própria cor
+  })
+
+  it('tabela opcional não preenchida é informativa, não impedimento', async () => {
+    api.requireSizeGrid = true
+    const id = await save(config({ option_keys: ['c0'] }))
+    const optional: CatalogOffersDeps = {
+      ...deps(), loadProfiles: async () => ({ family: {}, byPieces: {}, available: true }),
+      loadCategory: async () => ({ maxTitleLength: 60, attributes: [
+        ...api.categoryAttributes, { id: 'SIZE_GRID_ID', value_type: 'grid_id', tags: {} }, { id: 'SIZE_GRID_ROW_ID', value_type: 'grid_row_id', tags: {} },
+      ].map(normalizeAttribute) }),
+    }
+    const [result] = await runBulk(session, [id], { type: 'apply_defaults' }, {}, optional)
+    expect(result.defaults).toEqual({ status: 'updated', missing: null, optional: 'sem tabela de medidas' })
+    expect(result.message).toContain('não impede publicar')
+  })
+
+  it('sem tabela no padrão: informa que continua sem tabela', async () => {
+    api.requireSizeGrid = true
+    const id = await save(config())
+    const [result] = await apply(id, {})
+    expect(result.defaults).toEqual({ status: 'updated', missing: 'sem tabela de medidas', optional: null })
   })
 })

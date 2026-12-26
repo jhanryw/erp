@@ -48,6 +48,12 @@ export interface GroupConfig {
   common_attributes: GroupAttribute[]
   option_attributes: Record<string, GroupAttribute[]>
   size_attributes: Record<string, GroupAttribute[]>
+  /**
+   * Fotos EFETIVAS de itens já publicados (por variação), congeladas quando a oferta
+   * parcialmente publicada muda para os rascunhos. Gravado só pelo servidor.
+   * Atributos e descrição publicados ficam no metadata de cada anúncio.
+   */
+  published_pictures?: Record<string, PublishedPictures>
   item_attributes: Record<string, GroupAttribute[]>
   price: number | null
   item_prices: Record<string, number>
@@ -71,6 +77,27 @@ export interface GroupPhoto {
   variationId: number | null
   optionKey: string | null
   label: string
+}
+
+export interface PublishedPictures { common_pictures: string[]; option_pictures: string[]; keep_own_pictures: boolean }
+
+/** Guarda as fotos atuais dos publicados que ainda não têm registro. */
+export function freezePublishedPictures(config: GroupConfig, published: Array<{ variationId: number; optionKey: string }>): GroupConfig {
+  const saved = { ...(config.published_pictures ?? {}) }
+  for (const item of published) {
+    saved[String(item.variationId)] ??= {
+      common_pictures: config.common_pictures, option_pictures: config.option_pictures[item.optionKey] ?? [],
+      keep_own_pictures: Boolean(config.keep_own_pictures),
+    }
+  }
+  return { ...config, published_pictures: saved }
+}
+
+/** Configuração de fotos de um item: a congelada, se ele está publicado; senão a da oferta. */
+export function effectivePictureConfig(config: GroupConfig, item: { variationId: number; optionKey: string }, published: boolean): GroupConfig {
+  const saved = published ? config.published_pictures?.[String(item.variationId)] : undefined
+  if (!saved) return config
+  return { ...config, common_pictures: saved.common_pictures, keep_own_pictures: saved.keep_own_pictures, option_pictures: { [item.optionKey]: saved.option_pictures } }
 }
 
 export const MAX_PICTURES = 12
@@ -213,6 +240,15 @@ export function attributesForItem(
 }
 
 export type ItemState = 'published' | 'publishing' | 'failed' | 'pending'
+
+/**
+ * Situação ATUAL de um item. Erro da última tentativa é histórico: quem decide
+ * se dá para publicar é a pré-validação de agora (bloqueios do item e da oferta).
+ */
+export function itemReadiness(item: { state: ItemState; blockers: string[] }, offerBlocked: boolean): 'published' | 'publishing' | 'blocked' | 'ready' {
+  if (item.state === 'published' || item.state === 'publishing') return item.state
+  return offerBlocked || item.blockers.length ? 'blocked' : 'ready'
+}
 
 /**
  * confirmed   → todos publicados e o canal devolveu o MESMO id de grupo;

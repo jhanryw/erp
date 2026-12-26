@@ -8,10 +8,11 @@ import { Card } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { AttributeInput } from '@/components/channels/channel-listings-panel'
 import { SizeChartPicker } from './SizeChartPicker'
+import { adaptToCategory, fillMissing } from '@/lib/channels/sizeRows'
 import { mergeProfiles, type CatalogProfile } from '@/lib/catalog/offerPlanner'
 import { ProductMediaManager } from '@/app/(dashboard)/produtos/_components/product-media'
 import { formatCurrency } from '@/lib/utils/currency'
-import { emptyConfig, inModality, type GroupCandidate, type GroupConfig, type GroupMode, type GroupModality, type GroupPhoto, type GroupingState } from '@/lib/channels/grouping'
+import { emptyConfig, inModality, itemReadiness, type GroupCandidate, type GroupConfig, type GroupMode, type GroupModality, type GroupPhoto, type GroupingState } from '@/lib/channels/grouping'
 import type { GroupView } from '@/services/channels/listingGroups.service'
 import type { MercadoLivrePublishForm } from '@/services/channels/mercadolivreChannel'
 import type { CategorySuggestion } from '@/lib/integrations/mercadolivre/catalog'
@@ -33,7 +34,12 @@ const GROUPING: Record<GroupingState, { label: string; variant: 'success' | 'war
   unconfirmed: { label: 'publicado, agrupamento não confirmado', variant: 'warning' },
   divergent: { label: 'canal NÃO agrupou', variant: 'error' },
 }
-const STATE = { published: 'publicado', publishing: 'publicando', failed: 'falhou', pending: 'pendente' } as const
+const READINESS = {
+  published: { label: 'publicado', variant: 'default' },
+  publishing: { label: 'publicando', variant: 'default' },
+  blocked: { label: 'com pendências', variant: 'error' },
+  ready: { label: 'apta para publicar', variant: 'success' },
+} as const
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, { ...init, headers: { 'Content-Type': 'application/json' } })
@@ -170,6 +176,23 @@ export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
     } catch (e) { toast.error(message(e)) }
   }
 
+  /** Mesma categoria: nada é apagado. Categoria nova: mantém o compatível e confirma o descarte. */
+  async function chooseCategory(s: CategorySuggestion) {
+    const suggested = s.suggested_attributes ?? []
+    if (s.category_id === config.category_id) {
+      change({ domain_id: s.domain_id ?? config.domain_id, common_attributes: fillMissing(config.common_attributes, suggested) })
+      if (!form) await loadCategory(s.category_id, pool[0]?.productId)
+      return
+    }
+    try {
+      const next = await api<MercadoLivrePublishForm>(`/api/integrations/mercadolivre/categories/${s.category_id}${pool[0] ? `?product_id=${pool[0].productId}` : ''}`)
+      const { dropped, ...kept } = adaptToCategory(config, next, Boolean(s.domain_id) && s.domain_id === config.domain_id)
+      if (dropped.length && !window.confirm(`Ao trocar para "${s.category_name}", estas configurações serão descartadas: ${dropped.join(', ')}. Continuar?`)) return
+      change({ ...kept, category_id: s.category_id, domain_id: s.domain_id ?? null, common_attributes: fillMissing(kept.common_attributes, suggested) })
+      await loadCategory(s.category_id, pool[0]?.productId)
+    } catch (e) { toast.error(message(e)) }
+  }
+
   async function loadCategory(categoryId: string, productId: number | undefined) {
     try {
       const [f, t] = await Promise.all([
@@ -205,7 +228,9 @@ export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
     } catch (e) { toast.error('Não foi possível salvar', { description: message(e) }) } finally { setBusy(null) }
   }
 
-  const ready = view?.items.filter((i) => (i.state === 'pending' || i.state === 'failed') && i.blockers.length === 0) ?? []
+  const offerBlocked = Boolean(view?.errors.length)
+  const ready = view?.items.filter((i) => itemReadiness(i, false) === 'ready') ?? []
+  const blocked = view?.items.filter((i) => itemReadiness(i, offerBlocked) === 'blocked').length ?? 0
 
   async function publish() {
     if (!groupId) return
@@ -239,11 +264,16 @@ export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
   }
 
   async function saveAsDefault() {
+    const stored = defaults?.family.category_id
+    if (stored && stored !== config.category_id && !window.confirm(`O padrão da família usa a categoria ${stored}. Trocar para ${config.category_id} descarta a tabela de medidas e os atributos por tamanho salvos. Continuar?`)) return
     try {
-      await api(`/api/catalog/families/${familyId}/profile`, { method: 'PUT', body: JSON.stringify({ pieces: 0, channel: 'mercadolivre', config: {
-        category_id: config.category_id, domain_id: config.domain_id, common_attributes: config.common_attributes, size_attributes: config.size_attributes,
+      // Só os tamanhos desta oferta são enviados; os demais do padrão ficam como estão.
+      const edited = Object.fromEntries(Object.entries(config.size_attributes).filter(([k]) => config.size_ids.includes(Number(k))))
+      const r = await api<{ removed_rows: number }>(`/api/catalog/families/${familyId}/profile`, { method: 'PUT', body: JSON.stringify({ pieces: 0, channel: 'mercadolivre', preserve_sizes: true, config: {
+        category_id: config.category_id, domain_id: config.domain_id, common_attributes: config.common_attributes, size_attributes: edited,
       } }) })
       toast.success('Categoria, atributos e tabela de medidas viraram o padrão da família.')
+      if (r.removed_rows) toast.warning(`${r.removed_rows} tamanho(s) do padrão tinham linha de outra tabela: a linha foi removida. Confira nos padrões da família.`)
     } catch (e) { toast.error(message(e)) }
   }
 
@@ -328,7 +358,7 @@ export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
         <div className="flex flex-wrap gap-2">
           {suggestions.map((s) => (
             <button key={s.category_id} type="button" className={`rounded-lg border px-3 py-1.5 text-xs ${config.category_id === s.category_id ? 'border-brand text-brand' : 'border-border'}`}
-              onClick={() => { change({ category_id: s.category_id, domain_id: s.domain_id ?? null, common_attributes: s.suggested_attributes ?? [], size_attributes: {} }); loadCategory(s.category_id, pool[0]?.productId) }}>
+              onClick={() => chooseCategory(s)}>
               {s.category_name} ({s.category_id})
             </button>
           ))}
@@ -392,7 +422,7 @@ export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
           </>
         )}
         {grid && (
-          <SizeChartPicker key={groupId ?? 'new'} domainId={config.domain_id} grid={grid} productName={config.family_name || options.family.name}
+          <SizeChartPicker key={`${groupId ?? 'new'}-${config.category_id}`} domainId={config.domain_id} grid={grid} productName={config.family_name || options.family.name}
             sizes={chosenSizes.map((x) => ({ sizeId: x.sizeId!, size: x.size! }))} commonAttributes={config.common_attributes} sizeAttributes={config.size_attributes} onChange={change} />
         )}
       </Card>
@@ -435,6 +465,8 @@ export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
         <Card className="space-y-3 p-4">
           {heading('4. Pré-visualização e publicação')}
           {dirty && <p className="text-xs text-warning">Há alterações não salvas. Salve para atualizar a pré-visualização.</p>}
+          {!dirty && blocked > 0 && <p className="text-sm text-error">{blocked} combinação(ões) com pendências atuais: corrija antes de publicar.</p>}
+          {!dirty && blocked === 0 && ready.length > 0 && <p className="rounded-lg bg-success/10 px-3 py-2 text-sm text-success">Oferta apta para publicação: {ready.length} combinação(ões) sem pendências.</p>}
           {view.errors.map((e) => <p key={e} className="rounded-lg bg-error/10 px-3 py-2 text-xs text-error">{e}</p>)}
           {view.warnings.map((w) => <p key={w} className="text-xs text-warning">{w}</p>)}
           {view.missing.length > 0 && <p className="text-xs text-warning">Sem produto/kit cadastrado (não serão publicadas): {view.missing.join('; ')}.</p>}
@@ -479,11 +511,15 @@ export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
                     </td>
                     <td className="pr-3 text-right tabular-nums">{i.quantity}{i.quantity !== i.available && <span className="block text-[11px] text-text-muted">de {i.available}</span>}</td>
                     <td className="text-xs">
-                      {STATE[i.state]}
+                      <Badge variant={READINESS[itemReadiness(i, offerBlocked)].variant}>{READINESS[itemReadiness(i, offerBlocked)].label}</Badge>
                       {i.permalink && <> · <a href={i.permalink} target="_blank" rel="noreferrer" className="text-brand hover:underline">{i.externalListingId}</a></>}
-                      {i.error && <span className="block text-error">{i.error}</span>}
                       {i.blockers.map((b) => <span key={b} className="block text-error">{b}</span>)}
                       {i.warnings.map((w) => <span key={w} className="block text-warning">{w}</span>)}
+                      {i.error && (
+                        <span className="mt-1 block border-l-2 border-border pl-2 text-text-muted">
+                          <span className="font-medium">Última tentativa (histórico):</span> {i.error}
+                        </span>
+                      )}
                       {i.state !== 'published' && ['GTIN', 'COLOR', 'SIZE'].filter((id) => defOf(id)).length > 0 && (
                         <details>
                           <summary className="cursor-pointer text-text-muted">ajustar atributos</summary>

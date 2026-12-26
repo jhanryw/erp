@@ -26,7 +26,7 @@ const STATUS: Record<string, (o: OfferRow) => boolean> = {
 const ACTIONS = {
   publish: 'Publicar', pause: 'Pausar', activate: 'Reativar', sync: 'Sincronizar estoque', retry: 'Reprocessar falhas', close: 'Encerrar (definitivo)',
   price_set: 'Preço: definir valor', price_add: 'Preço: somar/subtrair R$', price_percent: 'Preço: variar %', price_reset: 'Preço: voltar ao do ERP',
-  title: 'Título', description: 'Descrição', pictures: 'Fotos: aplicar galeria atual', attributes: 'Atributo da categoria', apply_defaults: 'Aplicar padrões da família (rascunhos)',
+  title: 'Título', description: 'Descrição', pictures: 'Fotos: aplicar galeria atual', attributes: 'Atributo da categoria', apply_defaults: 'Aplicar padrões da família (itens não publicados)',
   dup_classic: 'Criar cópia Clássico', dup_premium: 'Criar cópia Premium', shopee: 'Rascunho para Shopee', delete: 'Excluir rascunhos',
 } as const
 
@@ -114,6 +114,32 @@ export function OffersCenter() {
     } catch (e) { toast.error(errorMessage(e)) } finally { setBusy(null); setResults(out); setPreview(null); await load() }
   }
 
+  const defaultsSummary = (r: BulkResult[], isPreview: boolean) => {
+    if (!r.some((x) => x.defaults)) return null
+    const updated = r.filter((x) => x.defaults?.status === 'updated').length
+    const ignored = r.filter((x) => x.defaults?.status === 'ignored').length
+    const failed = r.filter((x) => !x.defaults).length
+    const missing = r.filter((x) => x.defaults?.missing)
+    const optional = r.filter((x) => x.defaults?.optional)
+    return (
+      <div className="space-y-1 text-xs">
+        <p className="font-medium">{updated} oferta(s) {isPreview ? 'serão atualizadas' : 'atualizada(s)'} · {ignored} ignorada(s){failed ? ` · ${failed} com falha` : ''}</p>
+        {missing.length > 0 && (
+          <div className="text-warning">
+            <p>{missing.length} com pendência de tabela de medidas que impede publicar:</p>
+            <ul>{missing.map((x) => <li key={x.groupId}>{x.name}: {x.defaults!.missing}</li>)}</ul>
+          </div>
+        )}
+        {optional.length > 0 && (
+          <div className="text-text-muted">
+            <p>{optional.length} com tabela opcional não preenchida (informativo, não impede publicar):</p>
+            <ul>{optional.map((x) => <li key={x.groupId}>{x.name}: {x.defaults!.optional}</li>)}</ul>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   const list = (r: BulkResult[]) => (
     <ul className="max-h-64 overflow-y-auto text-xs">
       {r.map((x, i) => (
@@ -165,11 +191,12 @@ export function OffersCenter() {
           <div className="space-y-2 rounded-lg border border-border p-3">
             <p className="text-sm font-medium">Pré-visualização: {preview.label}{preview.itemIds ? ' (um item)' : ''}</p>
             {preview.action.type === 'close' && <p className="text-xs text-warning">Encerrar não tem volta: para vender de novo é preciso publicar um anúncio novo.</p>}
+            {defaultsSummary(preview.results, true)}
             {list(preview.results)}
             <Button size="sm" onClick={confirm} disabled={Boolean(busy)}>Confirmar e executar</Button>
           </div>
         )}
-        {results && <div className="rounded-lg border border-border p-3"><p className="text-sm font-medium">Resultado: {results.filter((r) => r.ok).length} ok, {results.filter((r) => !r.ok).length} com falha</p>{list(results)}</div>}
+        {results && <div className="rounded-lg border border-border p-3"><p className="text-sm font-medium">Resultado: {results.filter((r) => r.ok).length} ok, {results.filter((r) => !r.ok).length} com falha</p>{defaultsSummary(results, false)}{list(results)}</div>}
       </Card>
 
       <Card>

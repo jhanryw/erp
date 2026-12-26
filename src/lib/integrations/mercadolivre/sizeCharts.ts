@@ -161,18 +161,7 @@ export async function getSizeChart(ctx: Ctx, chartId: string, siteId?: string): 
   return parseSizeChart(res.data, siteId)
 }
 
-const normalizeSize = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/\s+/g, '').replace(/,/g, '.')
-
-/**
- * Linha da tabela cujo tamanho coincide com o da variação (o ML exige
- * SIZE idêntico ao da linha). Sem correspondência única → null (usuário escolhe).
- */
-export function matchSizeChartRow(rows: SizeChartRow[], size: string | null | undefined): SizeChartRow | null {
-  if (!size?.trim()) return null
-  const target = normalizeSize(size)
-  const hits = rows.filter((r) => r.sizes.some((s) => normalizeSize(s) === target))
-  return hits.length === 1 ? hits[0] : null
-}
+export { matchSizeChartRow } from '@/lib/channels/sizeRows'
 
 // ─── Criação de tabela SPECIFIC (POST /catalog/charts) ──────────────────────
 //
