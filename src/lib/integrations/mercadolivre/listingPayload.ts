@@ -15,6 +15,7 @@
  */
 
 import type { ChannelAttributeValue, ChannelListingDraft, ChannelListingSnapshot } from '@/lib/channels/types'
+import { MAIN_COLOR, suggestMainColor } from './mainColor'
 
 export type MercadoLivreListingModel = 'user_products' | 'legacy'
 
@@ -157,6 +158,12 @@ export function suggestAttributeValues(
   for (const def of definitions) {
     const text = semantic[def.id]
     if (!text) continue
+    // Lista fechada: sem correspondência oficial, não envia o nome comercial.
+    if (def.id === MAIN_COLOR && def.values.length) {
+      const main = suggestMainColor(text, def.values)
+      if (main) out.push({ id: def.id, value_id: main.id, value_name: main.name })
+      continue
+    }
     const match = def.values.find((v) => v.name.localeCompare(text, 'pt-BR', { sensitivity: 'base' }) === 0)
     out.push(match ? { id: def.id, value_id: match.id, value_name: match.name } : { id: def.id, value_name: text })
   }

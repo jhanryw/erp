@@ -52,8 +52,12 @@ export async function resolveMercadoLivreChannel(companyId: number): Promise<Cha
   const siteId = (settings.site_id ?? 'MLB').toUpperCase()
 
   let tags: string[] | undefined
+  let listingBlock: string[] | null = null
   try {
-    tags = (await fetchMe(row.id, companyId)).tags
+    const me = await fetchMe(row.id, companyId)
+    tags = me.tags
+    // Só bloqueia quando o canal diz explicitamente que não pode.
+    if (me.status?.list?.allow === false) listingBlock = me.status.list.codes ?? []
   } catch (err) {
     if (isMercadoLivreError(err) && err.kind === 'reauth_required') {
       throw new ListingError('needs_reauth', 'A conexão com o Mercado Livre precisa ser reautorizada.')
@@ -70,6 +74,7 @@ export async function resolveMercadoLivreChannel(companyId: number): Promise<Cha
     currencyId: CURRENCY_BY_SITE[siteId] ?? 'BRL',
     model: listingModelFromTags(tags),
     accountLabel: settings.nickname ?? null,
+    listingBlock,
     // Tag AO VIVO de /users/me (não o settings salvo): decide a trava de conta real.
     isTestAccount: Array.isArray(tags) ? tags.includes('test_user') : Boolean(settings.is_test_user),
   }

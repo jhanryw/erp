@@ -78,6 +78,8 @@ export class FakeMlMarket extends FakeMlApi {
   itemCounter = 0
   /** Liga o agrupamento: mesma categoria + mesmo family_name → mesma família. Desligado, cada item tem a sua. */
   groupByFamilyName = false
+  /** Recusa REAL de conta impedida (HTTP 403, `cause` como lista de textos). */
+  accountBlock: string[] | null = null
   private families = new Map<string, number>()
   private familyIdFor(payload: Record<string, unknown>, n: number): number {
     if (!this.groupByFamilyName) return 9000 + n
@@ -248,6 +250,11 @@ export class FakeMlMarket extends FakeMlApi {
     }
 
     // ── anúncios
+    if (this.accountBlock && method === 'POST' && (path === '/items/validate' || path === '/items')) {
+      return new Response(JSON.stringify({ cause: this.accountBlock, message: 'seller.unable_to_list', error: 'User is unable to list.', status: 403 }), {
+        status: 403, headers: { 'content-type': 'application/json', 'x-request-id': 'req-abc-123', 'x-correlation-id': 'corr-9' },
+      })
+    }
     if (method === 'POST' && path === '/items/validate') {
       const errors = this.itemErrors(payload)
       const warnings = [...this.validateWarnings, ...this.sizeWarnings(payload)]

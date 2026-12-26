@@ -39,7 +39,9 @@ import {
   type ResolvedShippingDimensions,
   type VariationShippingOverrides,
 } from '@/services/catalog/shippingDimensions'
-import { isMercadoLivreError } from '@/lib/integrations/mercadolivre/errors'
+import { describeMercadoLivreError, isAccountBlock, isMercadoLivreError } from '@/lib/integrations/mercadolivre/errors'
+import { applyKitAttributes, withPieceCount } from '@/lib/integrations/mercadolivre/kitAttributes'
+import { withoutTerm } from '@/lib/channels/grouping'
 import { logMercadoLivre, type MercadoLivreEvent, type MercadoLivreLogFields } from '@/lib/integrations/mercadolivre/log'
 import { validatePictureUrls } from '@/lib/integrations/mercadolivre/listingPayload'
 import { getVariationAvailability } from '@/services/inventory/availability.service'
@@ -57,7 +59,7 @@ import { resolveShopeeChannel } from './shopeeChannel'
 export type ListingErrorCode =
   | 'not_connected' | 'needs_reauth' | 'not_found' | 'manual_disabled' | 'invalid_images'
   | 'missing_attributes' | 'invalid_price' | 'already_published' | 'in_progress'
-  | 'needs_reconciliation' | 'not_published' | 'channel_error' | 'real_account_blocked' | 'validation_failed'
+  | 'needs_reconciliation' | 'not_published' | 'channel_error' | 'real_account_blocked' | 'validation_failed' | 'account_blocked'
 
 export class ListingError extends Error {
   constructor(readonly code: ListingErrorCode, message: string, readonly details: Record<string, unknown> = {}) {
@@ -79,6 +81,8 @@ export interface ChannelContext {
   isTestAccount: boolean
   /** Shopee: shop_id da loja (= sellerId). */
   shopId?: string
+  /** Presente = o canal informa que a conta NÃO pode publicar (códigos do motivo). */
+  listingBlock?: string[] | null
 }
 
 /**
@@ -265,8 +269,6 @@ export function resolveListingPrice(product: { base_price: number }, variation: 
 }
 
 /** Quantidade a enviar: vendável se habilitado manualmente; senão 0 (nunca negativo). */
-const PACK_ATTRIBUTE = 'PANTIES_NUMBER_BY_PACK'
-
 /** Teto opcional da oferta: nunca anuncia mais que isso (não reserva estoque). */
 export function capListingQuantity(quantity: number, maxQuantity: number | null | undefined): number {
   return maxQuantity == null ? quantity : Math.min(quantity, Math.max(0, maxQuantity))
@@ -294,7 +296,8 @@ function mergeAttributes(common: ChannelAttributeValue[] = [], specific: Channel
 
 function errorText(err: unknown): string {
   if (err instanceof ListingError) return err.message
-  if (isMercadoLivreError(err) || isShopeeError(err)) return `${err.kind}${err.httpStatus ? ` (${err.httpStatus})` : ''}: ${err.message}`
+  if (isMercadoLivreError(err)) return describeMercadoLivreError(err)
+  if (isShopeeError(err)) return `${err.kind}${err.httpStatus ? ` (${err.httpStatus})` : ''}: ${err.message}`
   return err instanceof Error ? err.message : 'erro inesperado'
 }
 
@@ -308,6 +311,12 @@ export interface AttemptRecord {
   price: number | null
   quantity: number | null
   category_id: string | null
+  /** Diagnóstico da resposta do canal (para o suporte). Nunca contém credencial. */
+  http_status?: number | null
+  code?: string | null
+  causes?: string[]
+  request_id?: string | null
+  correlation_id?: string | null
 }
 
 const MAX_ATTEMPT_HISTORY = 10
@@ -401,6 +410,13 @@ export function assertPublishAllowed(ctx: Pick<ChannelContext, 'isTestAccount'> 
   throw new ListingError('real_account_blocked', 'Publicação em conta REAL bloqueada nesta fase: conecte um usuário de TESTE do Mercado Livre.')
 }
 
+/** Bloqueio declarado pelo próprio canal (ML: /users/me → status.list.allow = false). */
+export function assertAccountCanList(ctx: Pick<ChannelContext, 'listingBlock'>): void {
+  if (!ctx.listingBlock) return
+  const codes = ctx.listingBlock.join(', ')
+  throw new ListingError('account_blocked', `A conta do Mercado Livre está impedida de publicar${codes ? ` (${codes})` : ''}. Regularize no Mercado Livre e tente de novo; nada foi enviado.`, { codes: ctx.listingBlock })
+}
+
 export async function publishListings(
   session: { companyId: number; userId: string },
   input: PublishInput,
@@ -412,6 +428,7 @@ export async function publishListings(
     throw new ListingError('not_connected', 'Conta do canal não corresponde à solicitada.')
   }
   assertPublishAllowed(ctx)
+  assertAccountCanList(ctx)
   // Oferta resolvida uma vez para o pedido inteiro (mesma chave em todas as variações).
   // Tipo de anúncio padrão é conceito do ML; outros canais não recebem um.
   const listingTypeId = input.listingTypeId ?? (ctx.provider === 'mercadolivre' ? 'gold_special' : undefined)
@@ -464,13 +481,11 @@ async function publishOne(
     return fail('invalid_images', `Nenhuma imagem válida (JPG/PNG pública).${pictures.invalid.length ? ` Recusadas: ${pictures.invalid.map((i) => i.reason).join('; ')}` : ''}`)
   }
 
-  const attributes = mergeAttributes(input.commonAttributes, vInput.attributes)
+  // Kit: a quantidade de peças vem da composição (nunca inventa cor).
+  const kit = applyKitAttributes(mergeAttributes(input.commonAttributes, vInput.attributes), product, input.categoryId, input.requiredAttributeIds)
+  if (kit.error) return fail('missing_attributes', kit.error)
+  const attributes = kit.attributes
   const filled = new Set(attributes.filter((a) => (a.value_id ?? '').toString().trim() || (a.value_name ?? '').toString().trim()).map((a) => a.id))
-  // Kit: informa a quantidade de peças quando a categoria pede (nunca inventa cor).
-  if (product.kitPieces && !filled.has(PACK_ATTRIBUTE) && (input.categoryId === 'MLB4954' || (input.requiredAttributeIds ?? []).some((a) => a.toUpperCase() === PACK_ATTRIBUTE))) {
-    attributes.push({ id: PACK_ATTRIBUTE, value_name: String(product.kitPieces) })
-    filled.add(PACK_ATTRIBUTE)
-  }
   const missing = (input.requiredAttributeIds ?? [])
     .map((id) => id.toUpperCase())
     .filter((id) => id !== 'SELLER_SKU' && !filled.has(id) && !(id === 'GTIN' && filled.has('EMPTY_GTIN_REASON')))
@@ -482,7 +497,9 @@ async function publishOne(
   // Teto informado agora vale sobre o gravado; retentativa sem informar mantém o gravado.
   const maxQuantity = vInput.maxQuantity !== undefined ? vInput.maxQuantity : current?.max_quantity
   const quantity = capListingQuantity(resolveListingQuantity(info), maxQuantity)
-  const productName = (input.familyName?.trim() || product.name)
+  // User Products: o canal acrescenta a cor ao título; o nome da família não a repete.
+  const productName = input.familyName?.trim()
+    || (ctx.model === 'user_products' && !product.is_kit ? withoutTerm(product.name, variation.color) : product.name)
   // Kit de cor única já traz a cor no nome.
   const colorInName = product.is_kit && variation.color && productName.toLowerCase().includes(variation.color.toLowerCase())
   const titleParts = [productName, colorInName ? null : variation.color, variation.size].filter(Boolean)
@@ -490,7 +507,7 @@ async function publishOne(
     sellerSku: variation.sku,
     productName,
     title: titleParts.join(' '),
-    description: input.description ?? null,
+    description: withPieceCount(input.description ?? null, product.kitPieces),
     categoryId: input.categoryId,
     price,
     currencyId: ctx.currencyId,
@@ -521,7 +538,7 @@ async function publishOne(
     leaseSeconds: d.leaseSeconds, channelPrice: vInput.channelPrice ?? null,
     metadata: {
       category_id: input.categoryId, domain_id: input.domainId ?? null, listing_type_id: draft.channelOptions.listing_type_id, family_name: productName,
-      description: input.description ?? null, attributes, model: ctx.model, offer_key: input.offerKey,
+      description: draft.description, attributes, model: ctx.model, offer_key: input.offerKey,
       ...(input.channelOptions ? { channel_options: input.channelOptions } : {}),
     },
     userId: session.userId,
@@ -549,8 +566,12 @@ async function publishOne(
   const listingId = begin.listing_id
   channelLog(ctx, 'publish_started', { listing_id: listingId, product_variation_id: pvid, quantity })
   let stage: 'validate' | 'create' = 'validate'
-  const attemptOf = (st: AttemptStage, error: string): AttemptRecord => ({
+  const attemptOf = (st: AttemptStage, error: string, err?: unknown): AttemptRecord => ({
     at: new Date().toISOString(), stage: st, error, price, quantity, category_id: input.categoryId,
+    ...(isMercadoLivreError(err) ? {
+      http_status: err.httpStatus, code: err.mlError, causes: err.causes.map((c) => c.code ?? c.message),
+      request_id: err.requestId, correlation_id: err.correlationId,
+    } : {}),
   })
   try {
     // O teto é gravado ANTES de criar: se falhar, nada é publicado (e o fan-out já o respeita).
@@ -589,14 +610,17 @@ async function publishOne(
     const nothingCreated = stage === 'validate' || isDefinitiveRejection(err)
     if (await d.repo.fail(session.companyId, listingId, attemptId, message)) {
       await recordAttempt(d.repo, session.companyId, listingId,
-        attemptOf(stage === 'validate' ? 'validate' : nothingCreated ? 'create_rejected' : 'create_unknown', message), nothingCreated)
+        attemptOf(stage === 'validate' ? 'validate' : nothingCreated ? 'create_rejected' : 'create_unknown', message, err), nothingCreated)
     }
     channelLog(ctx, 'publish_failed', {
       listing_id: listingId, product_variation_id: pvid,
       http_status: isMercadoLivreError(err) || isShopeeError(err) ? err.httpStatus : null,
+      request_id: isMercadoLivreError(err) ? err.requestId : null,
       reason: errKind(err),
     })
-    return fail((isMercadoLivreError(err) || isShopeeError(err)) && err.kind === 'reauth_required' ? 'needs_reauth' : 'channel_error', message, listingId)
+    const reason = isAccountBlock(err) ? 'account_blocked'
+      : (isMercadoLivreError(err) || isShopeeError(err)) && err.kind === 'reauth_required' ? 'needs_reauth' : 'channel_error'
+    return fail(reason, message, listingId)
   }
 }
 
@@ -754,7 +778,7 @@ export interface ListingContentPatch {
 }
 
 // Identificam a variação vendida: trocar seria anunciar outro produto.
-const IDENTITY_ATTRIBUTES = new Set(['SELLER_SKU', 'COLOR', 'SIZE', 'GTIN', 'PANTIES_NUMBER_BY_PACK', 'UNITS_PER_PACK'])
+const IDENTITY_ATTRIBUTES = new Set(['SELLER_SKU', 'COLOR', 'SIZE', 'GTIN', 'PANTIES_NUMBER_BY_PACK', 'UNITS_PER_PACK', 'IS_KIT'])
 
 /** Conteúdo de um anúncio publicado. O que o canal não permite falha com o motivo; nada é dado como feito sem resposta dele. */
 export async function updateListingContent(companyId: number, listingId: number, patch: ListingContentPatch, deps?: ListingsServiceDeps): Promise<ListingRow> {

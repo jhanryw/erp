@@ -101,6 +101,9 @@ function logApiError(input: MercadoLivreRequestInput, err: unknown): void {
     integration_id: input.integrationId,
     http_status: e.httpStatus,
     request_id: e.requestId,
+    correlation_id: e.correlationId,
+    error_code: e.mlError,
+    cause: e.causes.map((c) => c.code ?? c.message).join(', ') || null,
     reason: e.kind,
     path: input.path.split('?')[0],
   })

@@ -188,3 +188,17 @@ describe('mercadoLivreRequest (client central)', () => {
     expect(api.calls).toHaveLength(0)
   })
 })
+
+describe('identidade do vendedor na renovação', () => {
+  it('token de outra conta não é gravado e exige reconexão', async () => {
+    const s = seed(-1000)
+    const store = db.store()
+    const getState = store.getState
+    store.getState = async (...args) => ({ ...(await getState(...args))!, externalAccountId: '999999' })
+    await expect(getValidAccessToken(tokenInput(s.id, 'w1', { store }))).rejects.toMatchObject({ kind: 'reauth_required' })
+    expect(db.plainSecret(s.id, 'access_token')).toBe(s.access)
+    expect(db.row(s.id)!.status).toBe('needs_reauth')
+    expect(logs.join(' ')).toContain('seller_mismatch')
+    expect(logs.join(' ')).not.toMatch(/APP_USR-[0-9]|TG-[0-9]/)
+  })
+})

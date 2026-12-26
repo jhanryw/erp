@@ -28,7 +28,7 @@ export function channelErrorResponse(err: unknown): NextResponse {
   if (err instanceof ListingError) {
     const status =
       err.code === 'not_found' ? 404 :
-      err.code === 'real_account_blocked' ? 403 :
+      err.code === 'real_account_blocked' || err.code === 'account_blocked' ? 403 :
       err.code === 'not_connected' || err.code === 'needs_reauth' ? 409 :
       err.code === 'in_progress' || err.code === 'already_published' || err.code === 'needs_reconciliation' ? 409 :
       422

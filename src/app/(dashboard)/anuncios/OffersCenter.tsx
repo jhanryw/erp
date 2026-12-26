@@ -20,7 +20,7 @@ const STATUS: Record<string, (o: OfferRow) => boolean> = {
   'Ativo': (o) => o.counts.active > 0,
   'Pausado': (o) => o.counts.paused > 0,
   'Sem estoque': (o) => o.counts.outOfStock > 0,
-  'Com erro': (o) => o.counts.errors > 0,
+  'Com falha na última tentativa': (o) => o.counts.errors > 0,
   'Divergência de sincronização': (o) => o.counts.outdated > 0 || o.grouping === 'divergent',
 }
 const ACTIONS = {
@@ -30,8 +30,8 @@ const ACTIONS = {
   dup_classic: 'Criar cópia Clássico', dup_premium: 'Criar cópia Premium', shopee: 'Rascunho para Shopee', delete: 'Excluir rascunhos',
 } as const
 
-function toAction(kind: keyof typeof ACTIONS, value: string, attribute: ChannelAttributeValue | null): BulkAction | string {
-  if (kind === 'attributes') return attribute && (attribute.value_id || attribute.value_name) ? { type: 'attributes', attributes: [attribute] } : 'Escolha o atributo e o valor.'
+function toAction(kind: keyof typeof ACTIONS, value: string, attribute: ChannelAttributeValue | null, color: string): BulkAction | string {
+  if (kind === 'attributes') return attribute && (attribute.value_id || attribute.value_name) ? { type: 'attributes', attributes: [attribute], color: color || null } : 'Escolha o atributo e o valor.'
   const n = Number(value.replace(',', '.'))
   if (kind.startsWith('price_') && kind !== 'price_reset' && (!value.trim() || !Number.isFinite(n))) return 'Informe o valor.'
   if ((kind === 'title' || kind === 'description') && !value.trim()) return 'Informe o texto.'
@@ -62,6 +62,7 @@ export function OffersCenter() {
   const [preview, setPreview] = useState<{ label: string; action: BulkAction; ids: number[]; itemIds?: number[]; results: BulkResult[] } | null>(null)
   const [form, setForm] = useState<MercadoLivrePublishForm | null>(null)
   const [attribute, setAttribute] = useState<ChannelAttributeValue | null>(null)
+  const [color, setColor] = useState('')
   const [results, setResults] = useState<BulkResult[] | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
 
@@ -98,7 +99,7 @@ export function OffersCenter() {
     try { setPreview({ label, action, ids, itemIds, results: await call(action, ids, true, itemIds) }) } catch (e) { toast.error(errorMessage(e)) } finally { setBusy(null) }
   }
   function doPreview() {
-    const action = toAction(kind, value, attribute)
+    const action = toAction(kind, value, attribute, color)
     if (typeof action === 'string') return toast.error(action)
     return startPreview(ACTIONS[kind], action, selected)
   }
@@ -184,6 +185,12 @@ export function OffersCenter() {
             </select>
             {attribute && [...(form?.common_attributes ?? []), ...(form?.variation_attributes ?? [])].filter((d) => d.id === attribute.id).slice(0, 1)
               .map((d) => <AttributeInput key={d.id} def={d} value={attribute} onChange={(v) => { setAttribute(v); setPreview(null) }} />)}
+            {attribute && (
+              <select className="input-base h-9 !w-auto text-sm" aria-label="Cor ou composição" value={color} onChange={(e) => { setColor(e.target.value); setPreview(null) }}>
+                <option value="">Todas as cores das ofertas selecionadas</option>
+                {[...new Set(data.offers.filter((o) => selected.includes(o.id)).flatMap((o) => o.items.map((i) => i.option)))].map((c) => <option key={c} value={c}>Somente {c}</option>)}
+              </select>
+            )}
           </div>
         )}
         <p className="text-xs text-text-muted">Título publicado só muda em contas no modelo antigo do Mercado Livre; no modelo atual o próprio canal gera o título. Fotos e atributos podem levar alguns minutos para refletir nos anúncios do mesmo produto.</p>
@@ -225,7 +232,7 @@ export function OffersCenter() {
                         {o.counts.active > 0 && <Badge variant="success">{o.counts.active} ativo</Badge>}
                         {o.counts.paused > 0 && <Badge variant="warning">{o.counts.paused} pausado</Badge>}
                         {o.counts.outOfStock > 0 && <Badge variant="warning">{o.counts.outOfStock} sem estoque</Badge>}
-                        {o.counts.errors > 0 && <Badge variant="error">{o.counts.errors} erro</Badge>}
+                        {o.counts.errors > 0 && <Badge variant="default">{o.counts.errors} com falha anterior</Badge>}
                         {o.counts.outdated > 0 && <Badge variant="warning">{o.counts.outdated} desatualizado</Badge>}
                         {o.grouping === 'divergent' && <Badge variant="error">canal não agrupou</Badge>}
                       </div>
@@ -235,13 +242,13 @@ export function OffersCenter() {
                   {open.includes(o.id) && (
                     <tr><td /><td colSpan={5} className="px-3 pb-3">
                       <table className="w-full text-xs">
-                        <thead><tr className="text-left text-text-muted">{['Cor / composição', 'Tamanho', 'SKU', 'ID externo', 'Disponível', 'No canal', 'Preço', 'Estado', 'Erro', 'Ações'].map((h) => <th key={h} className="py-1 pr-3 font-medium">{h}</th>)}</tr></thead>
+                        <thead><tr className="text-left text-text-muted">{['Cor / composição', 'Tamanho', 'SKU', 'ID externo', 'Disponível', 'No canal', 'Preço', 'Estado', 'Última tentativa (histórico)', 'Ações'].map((h) => <th key={h} className="py-1 pr-3 font-medium">{h}</th>)}</tr></thead>
                         <tbody>
                           {o.items.map((i) => (
                             <tr key={i.itemId} className="border-t border-border">
                               <td className="py-1 pr-3">{i.option}</td><td className="pr-3">{i.size ?? 'Único'}</td><td className="pr-3">{i.sku}</td>
                               <td className="pr-3">{i.externalListingId ?? '—'}</td><td className="pr-3 tabular-nums">{i.available}</td><td className="pr-3 tabular-nums">{i.synced ?? '—'}</td>
-                              <td className="pr-3 whitespace-nowrap">{i.price != null ? formatCurrency(i.price) : '—'}</td><td className="pr-3">{i.status}</td><td className="pr-3 text-error">{i.error}{i.warning && <span className="text-warning">{i.warning}</span>}</td>
+                              <td className="pr-3 whitespace-nowrap">{i.price != null ? formatCurrency(i.price) : '—'}</td><td className="pr-3">{i.listingId ? 'publicado' : i.status}{i.listingId && i.status !== 'active' ? ` · ${i.status}` : ''}</td><td className={`pr-3 ${i.listingId ? 'text-error' : 'text-text-muted'}`}>{i.error}{i.warning && <span className="text-warning">{i.warning}</span>}</td>
                               <td className="whitespace-nowrap">
                                 {(i.listingId ? (['pause', 'activate', 'sync', 'close'] as const) : i.status === 'encerrado' ? [] : (['publish'] as const)).map((k) => (
                                   <button key={k} type="button" className="mr-2 text-brand hover:underline" disabled={Boolean(busy)} aria-label={`${ACTIONS[k]} ${i.sku}`}

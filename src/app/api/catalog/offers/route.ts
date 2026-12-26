@@ -17,7 +17,8 @@ export async function GET() {
       listCatalogListings(user.company_id),
       getMercadoLivreConnection(user.company_id),
     ])
-    const inOffer = new Set(offers.flatMap((o) => o.items.map((i) => i.listingId)))
+    // Tentativas sem anúncio no canal já aparecem dentro da própria oferta: não são "avulsos".
+    const inOffer = new Set(offers.flatMap((o) => o.items.flatMap((i) => [i.listingId, i.draftListingId])))
     return NextResponse.json({
       offers,
       loose: listings.ok ? listings.data.filter((l) => !inOffer.has(l.id)) : [],

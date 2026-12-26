@@ -33,6 +33,8 @@ export function parseMercadoLivreCauses(data: unknown): MercadoLivreCause[] {
   const cause = data && typeof data === 'object' ? (data as { cause?: unknown }).cause : null
   if (!Array.isArray(cause)) return []
   return cause
+    // Recusas de conta vêm como lista de textos (ex.: ["address_pending"]).
+    .map((c) => (typeof c === 'string' ? { message: c } : c))
     .filter((c): c is Record<string, unknown> => Boolean(c) && typeof c === 'object')
     .slice(0, 50)
     .map((c) => ({
@@ -51,13 +53,14 @@ export class MercadoLivreError extends Error {
   readonly mlError: string | null
   readonly retryAfterSeconds: number | null
   readonly requestId: string | null
+  readonly correlationId: string | null
   /** Itens de `cause` da resposta (validação de anúncio: erros e warnings), já redigidos. */
   readonly causes: MercadoLivreCause[]
 
   constructor(
     kind: MercadoLivreErrorKind,
     message: string,
-    opts: { httpStatus?: number | null; mlError?: string | null; retryAfterSeconds?: number | null; requestId?: string | null; causes?: MercadoLivreCause[] } = {},
+    opts: { httpStatus?: number | null; mlError?: string | null; retryAfterSeconds?: number | null; requestId?: string | null; correlationId?: string | null; causes?: MercadoLivreCause[] } = {},
   ) {
     super(redactSecrets(message))
     this.name = 'MercadoLivreError'
@@ -66,6 +69,7 @@ export class MercadoLivreError extends Error {
     this.mlError = opts.mlError ?? null
     this.retryAfterSeconds = opts.retryAfterSeconds ?? null
     this.requestId = opts.requestId ?? null
+    this.correlationId = opts.correlationId ?? null
     this.causes = opts.causes ?? []
   }
 
@@ -90,4 +94,18 @@ export function redactSecrets(text: string): string {
 
 export function isMercadoLivreError(err: unknown): err is MercadoLivreError {
   return err instanceof MercadoLivreError
+}
+
+/** Texto para o usuário e o histórico: status, mensagem, causas e ids de rastreio. */
+export function describeMercadoLivreError(err: MercadoLivreError): string {
+  const causes = err.causes.filter((c) => c.type === 'error').map((c) => c.message)
+  const ids = [err.requestId && `request-id ${err.requestId}`, err.correlationId && `correlation-id ${err.correlationId}`].filter(Boolean)
+  return `${err.kind}${err.httpStatus ? ` (${err.httpStatus})` : ''}: ${err.message}`
+    + (causes.length ? ` — causa: ${causes.join(', ')}` : '')
+    + (ids.length ? ` [${ids.join(', ')}]` : '')
+}
+
+/** Recusa da CONTA (vale para qualquer anúncio): insistir nos próximos itens não adianta. */
+export function isAccountBlock(err: unknown): boolean {
+  return isMercadoLivreError(err) && err.httpStatus === 403 && `${err.message} ${err.mlError ?? ''}`.includes('seller.unable_to_list')
 }

@@ -15,6 +15,8 @@ export const profileSchema = z.object({
     domain_id: z.string().max(80).nullish(),
     common_attributes: z.array(attribute).max(60).optional(),
     size_attributes: z.record(z.array(attribute).max(60)).optional(),
+    /** Por cor (id da cor): ex.: MAIN_COLOR. */
+    option_attributes: z.record(z.array(attribute).max(20)).optional(),
     title_template: z.string().max(160).nullish(),
     description_template: z.string().max(50_000).nullish(),
     prices: z.object({ gold_special: money.nullish(), gold_pro: money.nullish() }).optional(),
@@ -63,7 +65,7 @@ const action = z.discriminatedUnion('type', [
   z.object({ type: z.literal('close') }),
   z.object({ type: z.literal('retry') }),
   z.object({ type: z.literal('pictures') }),
-  z.object({ type: z.literal('attributes'), attributes: z.array(attribute).min(1).max(20) }),
+  z.object({ type: z.literal('attributes'), attributes: z.array(attribute).min(1).max(20), color: z.string().max(80).nullish() }),
   z.object({ type: z.literal('price'), operation: priceOperation }),
   z.object({ type: z.literal('title'), value: z.string().trim().min(1).max(160) }),
   z.object({ type: z.literal('description'), value: z.string().trim().min(1).max(50_000) }),

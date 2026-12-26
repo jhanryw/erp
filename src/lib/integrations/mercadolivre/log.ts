@@ -37,6 +37,9 @@ export interface MercadoLivreLogFields {
   user_id?: string | null
   http_status?: number | null
   request_id?: string | null
+  correlation_id?: string | null
+  error_code?: string | null
+  cause?: string | null
   worker_id?: string | null
   reason?: string | null
   path?: string | null
@@ -54,7 +57,7 @@ export interface MercadoLivreLogFields {
 
 const ALLOWED_KEYS: ReadonlyArray<keyof MercadoLivreLogFields> = [
   'company_id', 'integration_id', 'seller_id', 'user_id', 'http_status',
-  'request_id', 'worker_id', 'reason', 'path', 'duration_ms',
+  'request_id', 'correlation_id', 'error_code', 'cause', 'worker_id', 'reason', 'path', 'duration_ms',
   'listing_id', 'product_variation_id', 'external_listing_id', 'quantity',
   'topic', 'event_id', 'channel_order_id', 'external_order_id', 'action',
 ]

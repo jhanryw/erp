@@ -161,6 +161,16 @@ export function containsTerm(name: string, term: string): boolean {
   return new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`).test(fold(name))
 }
 
+/** Remove `term` (palavra inteira, sem acento/caixa) do nome; sobrando nada, mantém o nome. */
+export function withoutTerm(name: string, term: string | null | undefined): string {
+  if (!term || !containsTerm(name, term)) return name
+  const wanted = fold(term).split(/[\s-]+/).filter(Boolean)
+  const words = name.split(/\s+/)
+  const at = words.findIndex((_, i) => wanted.every((w, j) => fold(words[i + j] ?? '') === w))
+  if (at < 0) return name
+  return words.filter((_, i) => i < at || i >= at + wanted.length).join(' ') || name
+}
+
 /**
  * Regras do nome genérico. Cor ou tamanho no nome separam a família no canal.
  * Tamanhos de uma letra (P, M, G) só contam quando há barra (P/M, G/GG) ou
@@ -212,8 +222,10 @@ export function picturesForItem(
   const resolve = (ids: string[]) => ids.map((id) => byId.get(id)).filter((p): p is GroupPhoto => Boolean(p))
   const chosen = resolve(config.option_pictures[item.optionKey] ?? [])
   const useOwn = !chosen.length && (config.keep_own_pictures || !config.common_pictures.length)
+  // Foto do cadastro escolhida para OUTRA cor não serve de padrão para esta (kits guardam todas as cores no mesmo produto).
+  const otherColors = new Set(Object.entries(config.option_pictures).filter(([k]) => k !== item.optionKey).flatMap(([, ids]) => ids))
   const own = !useOwn ? chosen : library
-    .filter((p) => p.productId === item.productId && (p.variationId === null || p.variationId === item.variationId))
+    .filter((p) => p.productId === item.productId && (p.variationId === null || p.variationId === item.variationId) && !(p.variationId === null && otherColors.has(p.publicId)))
     // Fotos da própria variação antes das do produto (mesma ordem da publicação individual).
     .sort((a, b) => Number(a.variationId === null) - Number(b.variationId === null))
   const list = [...own, ...resolve(config.common_pictures)]

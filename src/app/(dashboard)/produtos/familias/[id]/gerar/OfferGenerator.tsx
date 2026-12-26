@@ -100,7 +100,7 @@ export function OfferGenerator({ familyId, initialPieces, initialLevels, photos 
         </div>
       </Card>
 
-      <FamilyDefaults familyId={familyId} familyName={data.family.name} levels={levels} pieces={piecesList} photos={photos}
+      <FamilyDefaults colors={colors} familyId={familyId} familyName={data.family.name} levels={levels} pieces={piecesList} photos={photos}
         sizes={sizes.map((x) => ({ sizeId: x.id, size: x.name }))} productId={data.candidates.find((c) => c.modality === 'unit')?.productId ?? data.candidates[0]?.productId ?? null}
         onSaved={(next) => { setLevels(next); setOffers(null) }} />
 

@@ -4,7 +4,7 @@
  * matriz de ofertas. Nada é publicado, criado no canal ou movimentado.
  */
 import {
-  buildCombinations, emptyConfig, inModality,
+  buildCombinations, emptyConfig, inModality, withoutTerm,
   type GroupAttribute, type GroupCandidate, type GroupConfig, type GroupModality,
 } from '@/lib/channels/grouping'
 
@@ -19,6 +19,8 @@ export interface CatalogProfile {
   domain_id?: string | null
   common_attributes?: GroupAttribute[]
   size_attributes?: Record<string, GroupAttribute[]>
+  /** Por cor (id da cor como texto): ex.: MAIN_COLOR escolhida à mão. */
+  option_attributes?: Record<string, GroupAttribute[]>
   /** Modelos: {kit} {qtd} {familia} {composicao} {cor} {marca} {material} {tamanhos}. */
   title_template?: string | null
   description_template?: string | null
@@ -53,6 +55,18 @@ export function defaultDescription(values: Record<string, string>, colors: strin
 
 export const attributeText = (profile: CatalogProfile, id: string) => profile.common_attributes?.find((a) => a.id === id)?.value_name ?? ''
 
+/** Aplica os atributos por cor do padrão sobre os da oferta, só nas opções que ela vende. */
+export function withColorDefaults(
+  current: Record<string, GroupAttribute[]>, defaults: Record<string, GroupAttribute[]> | undefined, optionKeys: string[],
+): Record<string, GroupAttribute[]> {
+  const out = { ...current }
+  for (const key of optionKeys) {
+    const add = defaults?.[key]?.filter((a) => a.value_id || a.value_name) ?? []
+    if (add.length) out[key] = [...new Map([...(out[key] ?? []), ...add].map((a) => [a.id, a])).values()]
+  }
+  return out
+}
+
 /** Padrões da família ← padrões da quantidade (o mais específico vence; vazio não apaga). */
 export function mergeProfiles(family: CatalogProfile | undefined, pieces: CatalogProfile | undefined): CatalogProfile {
   const base: CatalogProfile = { ...(family ?? {}) }
@@ -61,7 +75,7 @@ export function mergeProfiles(family: CatalogProfile | undefined, pieces: Catalo
     if (key === 'common_attributes') {
       const map = new Map([...(base.common_attributes ?? []), ...(value as GroupAttribute[])].map((a) => [a.id, a]))
       base.common_attributes = [...map.values()]
-    } else if (key === 'prices' || key === 'option_pictures' || key === 'size_attributes') {
+    } else if (key === 'prices' || key === 'option_pictures' || key === 'size_attributes' || key === 'option_attributes') {
       (base as any)[key] = { ...((base as any)[key] ?? {}), ...(value as object) }
     } else if (!(Array.isArray(value) && value.length === 0)) (base as any)[key] = value
   }
@@ -160,7 +174,9 @@ export function planOffers(input: {
           cor: f.format === 'color' || f.format === 'custom' || (f.format === 'all' && f.optionKeys.length === 1) ? f.label : '',
           marca: profile.marca ?? attributeText(profile, 'BRAND'), material: profile.material ?? attributeText(profile, 'MATERIAL'), tamanhos: sizes.join(', '),
         }
-        let title = renderTemplate(profile.title_template?.trim() || DEFAULT_TITLE, values)
+        // A cor fica na descrição e no nome interno; no nome do canal o Mercado Livre já a acrescenta.
+        let title = renderTemplate(profile.title_template?.trim() || DEFAULT_TITLE, { ...values, cor: '' })
+        if (f.optionKeys.length === 1 && f.modality !== 'mixed') for (const color of colors) title = withoutTerm(title, color)
         // Formatos diferentes precisam de nomes diferentes, senão o canal pode juntá-los.
         if (f.format === 'fixed') title = `${title} Composições`
         if (f.format === 'combined') title = `${title} Variados`
@@ -180,7 +196,7 @@ export function planOffers(input: {
           category_id: profile.category_id ?? null, domain_id: profile.domain_id ?? null,
           description: profile.description_template?.trim() ? renderTemplate(profile.description_template, values) : defaultDescription(values, colors, f.format === 'mixed'),
           common_attributes: profile.common_attributes ?? [], size_attributes: profile.size_attributes ?? {},
-          option_attributes: mixedAttributes, price,
+          option_attributes: withColorDefaults(mixedAttributes, profile.option_attributes, f.optionKeys), price,
           common_pictures: profile.common_pictures ?? [], keep_own_pictures: true,
           option_pictures: Object.fromEntries(Object.entries(profile.option_pictures ?? {}).filter(([k, v]) => f.optionKeys.includes(k) && v.length)),
         }
@@ -210,7 +226,7 @@ export function planOffers(input: {
     names.set(k, [...(names.get(k) ?? []), o])
   }
   for (const list of names.values()) {
-    if (list.length > 1) for (const o of list) o.issues.push('Outra oferta usa o mesmo nome: o canal pode juntá-las.')
+    if (list.length > 1) for (const o of list) o.issues.push('Outra oferta usa o mesmo nome: o Mercado Livre reúne as duas numa só família. Publique cada variação em apenas uma delas.')
   }
   return offers
 }

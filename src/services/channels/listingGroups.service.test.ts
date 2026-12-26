@@ -3,7 +3,7 @@ import {
   deleteListingGroup, getListingGroup, publishListingGroup, saveListingGroup, verifyListingGroup,
   type GroupItemRow, type GroupRow, type GroupsRepo, type ListingGroupsDeps, type NewGroupItem,
 } from './listingGroups.service'
-import { runBulk, type CatalogOffersDeps } from './catalogOffers.service'
+import { listOffers, runBulk, type CatalogOffersDeps } from './catalogOffers.service'
 import type { CatalogProfile } from '@/lib/catalog/offerPlanner'
 import { ListingError, syncListing, type AvailabilityInfo, type ChannelContext, type ProductSource } from './listings.service'
 import { MemoryRepo } from './memoryListingsRepo.testutil'
@@ -498,5 +498,170 @@ describe('aplicar padrões da família', () => {
     const id = await save(config())
     const [result] = await apply(id, {})
     expect(result.defaults).toEqual({ status: 'updated', missing: 'sem tabela de medidas', optional: null })
+  })
+})
+
+describe('finalização Mercado Livre — cor principal, kits, bloqueio de conta e parciais', () => {
+  // Valores oficiais de MAIN_COLOR em MLB4954 (GET /categories/MLB4954/attributes, 2026-12-26).
+  const MAIN = [['2450295', 'Preto'], ['2450293', 'Azul'], ['2450307', 'Vermelho'], ['2450311', 'Violeta'], ['2450291', 'Marrom'], ['2450314', 'Verde'],
+    ['2450327', 'Laranja'], ['2450278', 'Azul celeste'], ['2450312', 'Rosa'], ['2450289', 'Dourado'], ['2450303', 'Prateado'], ['2450296', 'Amarelo'],
+    ['2450294', 'Cinza'], ['2450308', 'Branco'], ['46671867', 'Multicolorido'], ['2450281', 'Bege']].map(([id, name]) => ({ id, name }))
+  const mlDeps = (): CatalogOffersDeps => ({
+    ...deps(),
+    loadCategory: async () => ({
+      maxTitleLength: 60,
+      attributes: [
+        ...api.categoryAttributes,
+        { id: 'MAIN_COLOR', name: 'Cor principal', value_type: 'list', tags: { variation_attribute: true }, values: MAIN },
+        { id: 'PANTIES_NUMBER_BY_PACK', name: 'Quantidade de calcinhas por kit', value_type: 'number', tags: {} },
+        { id: 'IS_KIT', name: 'É kit', value_type: 'boolean', tags: { hidden: true }, values: [{ id: '242084', name: 'Não' }, { id: '242085', name: 'Sim' }] },
+      ].map(normalizeAttribute),
+    }),
+    loadProfiles: async () => ({ family: {}, byPieces: {}, available: true }),
+  })
+  beforeEach(() => { api.validCategories.add('MLB4954') })
+  const send = (id: number) => publishListingGroup(session, id, {}, mlDeps())
+  const look = (id: number) => getListingGroup(COMPANY, id, mlDeps())
+  const make = (over: Partial<GroupConfig>, opts: Partial<{ modality: GroupModality; pieces: number }> = {}) =>
+    save(config({ category_id: 'MLB4954', description: 'Kit com 3 peças.', ...over }), opts)
+  const attr = (item: { attributes: Array<{ id: string; value_id?: string | null; value_name?: string | null }> }, id: string) => item.attributes.find((a) => a.id === id)
+  const byColor = (color: string) => [...api.items.values()].find((i) => attr(i, 'COLOR')?.value_name === color)!
+
+  it('MAIN_COLOR vai com o id oficial e COLOR mantém o nome comercial', async () => {
+    await send(await make({}))
+    const expected: Record<string, [string, string]> = {
+      'Azul Claro': ['2450293', 'Azul'], Bege: ['2450281', 'Bege'], Branco: ['2450308', 'Branco'],
+      Marrom: ['2450291', 'Marrom'], Preto: ['2450295', 'Preto'], 'Rosê': ['2450312', 'Rosa'],
+    }
+    for (const [color, [id, name]] of Object.entries(expected)) {
+      expect(attr(byColor(color), 'MAIN_COLOR')).toEqual({ id: 'MAIN_COLOR', value_id: id, value_name: name })
+    }
+  })
+
+  it('escolha manual por cor vence a sugestão; valor inexistente bloqueia antes de chamar o canal', async () => {
+    const ok = await make({ option_keys: ['c0'], option_attributes: { c0: [{ id: 'MAIN_COLOR', value_id: '2450278', value_name: 'Azul celeste' }] } })
+    await send(ok)
+    expect(attr(byColor('Azul Claro'), 'MAIN_COLOR')?.value_id).toBe('2450278')
+    const bad = await make({ option_keys: ['c1'], offer_key: 'bad', option_attributes: { c1: [{ id: 'MAIN_COLOR', value_name: 'Furta-cor' }] } })
+    expect((await look(bad)).items[0].blockers.join(' ')).toContain('Cor principal "Furta-cor" não é aceita')
+  })
+
+  it('sortido vai como Multicolorido, sem cor específica', async () => {
+    await send(await make({ option_keys: ['kit400'], family_name: 'Kit 3 Sortido Invisible' }, { modality: 'mixed' }))
+    const item = [...api.items.values()][0]
+    expect(attr(item, 'MAIN_COLOR')?.value_id).toBe('46671867')
+  })
+
+  it.each([3, 5, 7, 10])('kit %i informa as peças e available_quantity é a quantidade de KITS', async (n) => {
+    addProduct(600 + n, 'single_color', n, 'c4', 'Preto', 'Preto', `Kit ${n} Preto`)
+    await send(await make({ option_keys: ['c4'], family_name: `Kit ${n} Invisible Low`, description: null,
+      common_attributes: [...config().common_attributes, { id: 'PANTIES_NUMBER_BY_PACK', value_name: '1' }] }, { pieces: n }))
+    const posted = [...api.items.values()].filter((i) => i.family_name === `Kit ${n} Invisible Low`)
+    expect(posted).toHaveLength(2)
+    for (const item of posted) {
+      expect(attr(item, 'PANTIES_NUMBER_BY_PACK')?.value_name).toBe(String(n))
+      expect(attr(item, 'IS_KIT')?.value_id).toBe('242085')
+      expect(item.available_quantity).toBe(5)
+    }
+    const validated = api.calls.find((c) => c.url.endsWith('/items/validate'))
+    expect(validated).toBeDefined()
+    expect(listings.rows[0].metadata.description).toContain(`Quantidade: ${n} peças`)
+  })
+
+  it('nome de kit sem a quantidade não publica', async () => {
+    await expect(send(await make({ family_name: 'Kit Invisible Low' }))).rejects.toThrow(/quantidade/)
+    expect(posts()).toHaveLength(0)
+  })
+
+  it('oferta de cor exclusiva pode ter a cor no nome: publica, com aviso', async () => {
+    const id = await make({ option_keys: ['c4'], family_name: 'Kit 3 Invisible Low Preto' })
+    expect((await look(id)).errors).toEqual([])
+    expect((await look(id)).warnings.join(' ')).toContain('contém a cor "Preto"')
+    await send(id)
+    expect(posts()).toHaveLength(2)
+  })
+
+  it('com várias cores, uma cor no nome continua bloqueada', async () => {
+    await expect(send(await make({ family_name: 'Kit 3 Invisible Low Preto' }))).rejects.toThrow(/cor "Preto"/)
+  })
+
+  it('uma galeria por cor e quantidade serve os dois tamanhos, na oferta exclusiva e na de todas as cores', async () => {
+    const gallery = { c4: ['p104'] }
+    const only = await look(await make({ option_keys: ['c4'], option_pictures: gallery }))
+    const all = await look(await make({ offer_key: 'all', option_pictures: gallery }))
+    for (const items of [only.items, all.items.filter((i) => i.optionKey === 'c4')]) {
+      expect(items.map((i) => i.pictures.map((p) => p.url))).toEqual([[url('p104')], [url('p104')]])
+    }
+  })
+
+  it('403 de conta impedida: para no primeiro item e guarda causa, status e ids', async () => {
+    api.accountBlock = ['address_pending']
+    const { results, stopped } = await send(await make({}))
+    expect(stopped).toBe(true)
+    expect(results).toHaveLength(1)
+    expect(results[0]).toMatchObject({ status: 'failed', reason: 'account_blocked' })
+    expect(listings.rows[0].metadata.last_attempt).toMatchObject({
+      http_status: 403, code: 'User is unable to list.', causes: ['address_pending'], request_id: 'req-abc-123', correlation_id: 'corr-9',
+    })
+    expect(listings.rows[0].last_error).toContain('address_pending')
+    // histórico, não bloqueio permanente: liberada a conta, publica
+    api.accountBlock = null
+    await send(groups.groups[0].id)
+    expect([...api.items.values()]).toHaveLength(12)
+  })
+
+  it('status.list.allow = false na conta: nada é enviado', async () => {
+    const id = await make({})
+    const blocked = { ...mlDeps(), resolveChannel: async () => ({ ...ctx(), listingBlock: ['address_pending'] }) }
+    await expect(publishListingGroup(session, id, {}, blocked)).rejects.toThrow(/impedida de publicar \(address_pending\)/)
+    expect(api.calls.filter((c) => c.method === 'POST')).toHaveLength(0)
+  })
+
+  it('parcial: corrigir a cor completa os recusados sem recriar publicados nem vínculos', async () => {
+    const id = await make({ option_attributes: { c0: [{ id: 'MAIN_COLOR', value_name: 'Furta-cor' }] } })
+    await send(id)
+    const published = listings.rows.filter((r) => r.external_listing_id).map((r) => [r.id, r.external_listing_id])
+    expect(published).toHaveLength(10)
+    const [offer] = await listOffers(COMPANY, mlDeps())
+    expect(offer.items.filter((i) => i.listingId == null)).toHaveLength(2)
+
+    const preview = await runBulk(session, [id], { type: 'publish' }, { preview: true }, mlDeps())
+    expect(preview.every((r) => !r.ok && r.message.startsWith('Pendência atual'))).toBe(true)
+    await runBulk(session, [id], { type: 'attributes', attributes: [{ id: 'MAIN_COLOR', value_id: '2450293', value_name: 'Azul' }], color: 'Azul Claro' }, {}, mlDeps())
+    await runBulk(session, [id], { type: 'retry' }, {}, mlDeps())
+
+    expect(posts()).toHaveLength(12)
+    expect(listings.rows).toHaveLength(12)
+    for (const [rowId, external] of published) expect(listings.rows.find((r) => r.id === rowId)!.external_listing_id).toBe(external)
+    // publicados não recebem nenhum PUT
+    expect(api.calls.filter((c) => c.method === 'PUT')).toHaveLength(0)
+  })
+
+  it('vínculo de tentativa recusada aparece na oferta (não como avulso) e é reaproveitado', async () => {
+    api.accountBlock = ['address_pending']
+    const id = await make({ option_keys: ['c0'] })
+    await send(id)
+    const [offer] = await listOffers(COMPANY, mlDeps())
+    expect(offer.items[0]).toMatchObject({ listingId: null, draftListingId: listings.rows[0].id })
+    api.accountBlock = null
+    await send(id)
+    expect(listings.rows).toHaveLength(2)
+  })
+
+  it('cor sem galeria não herda a foto escolhida para outra cor do mesmo produto', async () => {
+    const shared = { productId: 100, variationId: null, kind: 'kit' as const, label: '' }
+    photos = [{ ...shared, publicId: 'preta', url: url('preta'), optionKey: 'c0' }]
+    const [first, second] = (await look(await make({ option_keys: ['c0', 'c1'], option_pictures: { c1: ['preta'] } }))).items
+      .filter((i) => i.sizeId === 1)
+    expect(first.pictures).toHaveLength(0)
+    expect(second.pictures).toHaveLength(1)
+  })
+
+  it('pacote de envio sem unidade é pendência; completo não gera aviso', async () => {
+    const pack = (v: string[]) => ['HEIGHT', 'WIDTH', 'LENGTH', 'WEIGHT'].map((d, i) => ({ id: `SELLER_PACKAGE_${d}`, value_name: v[i] }))
+    const bad = await make({ option_keys: ['c0'], common_attributes: [...config().common_attributes, ...pack(['5', '20 cm', '25 cm', '200 g'])] })
+    expect((await look(bad)).items[0].blockers.join(' ')).toContain('SELLER_PACKAGE_HEIGHT')
+    const good = await make({ option_keys: ['c0'], offer_key: 'ok', common_attributes: [...config().common_attributes, ...pack(['5 cm', '20 cm', '25 cm', '200 g'])] })
+    expect((await look(good)).items[0].warnings.join(' ')).not.toContain('Pacote')
   })
 })

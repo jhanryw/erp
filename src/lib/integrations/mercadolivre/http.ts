@@ -76,6 +76,7 @@ export async function mlHttp<T = unknown>(req: MlHttpRequest): Promise<MlHttpRes
   }
 
   const requestId = res.headers.get('x-request-id')
+  const correlationId = res.headers.get('x-correlation-id')
   const text = await res.text().catch(() => '')
   let data: unknown = null
   if (text) {
@@ -83,7 +84,7 @@ export async function mlHttp<T = unknown>(req: MlHttpRequest): Promise<MlHttpRes
   }
 
   if (res.ok) return { status: res.status, data: data as T, requestId }
-  throw toMercadoLivreError(res.status, data, res.headers.get('retry-after'), requestId, `${req.method} ${url.pathname}`)
+  throw toMercadoLivreError(res.status, data, res.headers.get('retry-after'), requestId, `${req.method} ${url.pathname}`, correlationId)
 }
 
 export function toMercadoLivreError(
@@ -92,6 +93,7 @@ export function toMercadoLivreError(
   retryAfterHeader: string | null,
   requestId: string | null,
   where: string,
+  correlationId: string | null = null,
 ): MercadoLivreError {
   const obj = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
   const mlError = typeof obj.error === 'string' ? obj.error : null
@@ -99,7 +101,7 @@ export function toMercadoLivreError(
     ? obj.error_description
     : typeof obj.message === 'string' ? obj.message : ''
   const message = `Mercado Livre ${status} em ${where}${mlError ? ` (${mlError})` : ''}${description ? `: ${description}` : ''}`
-  const opts = { httpStatus: status, mlError, requestId, causes: parseMercadoLivreCauses(data) }
+  const opts = { httpStatus: status, mlError, requestId, correlationId, causes: parseMercadoLivreCauses(data) }
 
   if (mlError === 'invalid_grant') return new MercadoLivreError('reauth_required', message, opts)
   if (status === 429) {

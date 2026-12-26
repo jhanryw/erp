@@ -40,6 +40,8 @@ export const REFRESH_POLL_MS = 250
 
 export interface IntegrationTokenState {
   status: string
+  /** Vendedor conectado (user_id do ML). A renovação não pode trocar de conta. */
+  externalAccountId?: string | null
   tokenExpiresAt: Date | null
   tokenRefreshedAt: Date | null
 }
@@ -113,7 +115,7 @@ export async function getValidAccessToken(input: GetAccessTokenInput): Promise<A
 
     const claim = await store.claim(integrationId, companyId, workerId, REFRESH_LEASE_SECONDS)
     if (claim.claimed) {
-      return await refreshAsOwner({ ...input, workerId, now }, claim.state)
+      return await refreshAsOwner({ ...input, workerId, now }, claim.state, state.externalAccountId ?? null)
     }
 
     // Outro worker está renovando: espera e relê (no próximo giro o token
@@ -137,6 +139,7 @@ export async function getValidAccessToken(input: GetAccessTokenInput): Promise<A
 async function refreshAsOwner(
   input: GetAccessTokenInput & { workerId: string; now: () => Date },
   claimedState: IntegrationTokenState | null,
+  expectedSellerId: string | null,
 ): Promise<AccessTokenResult> {
   const { integrationId, companyId, store, workerId } = input
 
@@ -170,6 +173,12 @@ async function refreshAsOwner(
     throw mlErr
   }
 
+  if (expectedSellerId && tokens.userId && tokens.userId !== 'undefined' && tokens.userId !== expectedSellerId) {
+    await store.fail(integrationId, companyId, workerId, true, 'seller_mismatch')
+    logMercadoLivre('mercadolivre.token.refresh_failed', { company_id: companyId, integration_id: integrationId, worker_id: workerId, reason: 'seller_mismatch' })
+    throw new MercadoLivreError('reauth_required', 'O token renovado pertence a outra conta do Mercado Livre. Reconecte a conta correta.')
+  }
+
   const persisted = await store.complete(integrationId, companyId, workerId, tokens)
   if (!persisted) {
     // Lease perdido (só ocorre se o refresh demorar mais que o lease — o
@@ -190,9 +199,12 @@ function toDate(value: string | null | undefined): Date | null {
   return value ? new Date(value) : null
 }
 
-function parseState(row: { status?: string; credential_expires_at?: string | null; credential_refreshed_at?: string | null } | null): IntegrationTokenState | null {
+function parseState(row: { status?: string; credential_expires_at?: string | null; credential_refreshed_at?: string | null; external_account_id?: string | null } | null): IntegrationTokenState | null {
   if (!row || !row.status || row.status === 'not_found') return null
-  return { status: row.status, tokenExpiresAt: toDate(row.credential_expires_at), tokenRefreshedAt: toDate(row.credential_refreshed_at) }
+  return {
+    status: row.status, tokenExpiresAt: toDate(row.credential_expires_at), tokenRefreshedAt: toDate(row.credential_refreshed_at),
+    ...(row.external_account_id ? { externalAccountId: String(row.external_account_id) } : {}),
+  }
 }
 
 export function createSupabaseTokenStore(): TokenStore {
@@ -202,7 +214,7 @@ export function createSupabaseTokenStore(): TokenStore {
     async getState(integrationId, companyId) {
       const { data, error } = await admin
         .from('company_integrations')
-        .select('status, credential_expires_at, credential_refreshed_at')
+        .select('status, credential_expires_at, credential_refreshed_at, external_account_id')
         .eq('id', integrationId)
         .eq('company_id', companyId)
         .eq('provider', 'mercadolivre')

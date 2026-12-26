@@ -19,6 +19,7 @@ import type { CategorySuggestion } from '@/lib/integrations/mercadolivre/catalog
 import { SizeChartPicker } from '../anunciar/SizeChartPicker'
 import { adaptToCategory, fillMissing } from '@/lib/channels/sizeRows'
 import { KitGallery } from '../kits/[pieces]/KitGallery'
+import { MainColorSelect } from '@/components/channels/main-color-select'
 
 export type ProfileLevels = { family: CatalogProfile; byPieces: Record<number, CatalogProfile> }
 
@@ -26,7 +27,7 @@ export type ProfileLevels = { family: CatalogProfile; byPieces: Record<number, C
 const ALWAYS = /^(SELLER_PACKAGE_|EMPTY_GTIN_REASON$)/
 const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
 
-export function FamilyDefaults({ familyId, familyName, levels, pieces, sizes, photos, productId, onSaved }: {
+export function FamilyDefaults({ familyId, familyName, levels, pieces, sizes, photos, productId, colors, onSaved }: {
   familyId: number
   familyName: string
   levels: ProfileLevels
@@ -34,6 +35,7 @@ export function FamilyDefaults({ familyId, familyName, levels, pieces, sizes, ph
   sizes: Array<{ sizeId: number; size: string }>
   photos: GroupPhoto[]
   productId: number | null
+  colors: Array<{ id: string; name: string }>
   onSaved: (levels: ProfileLevels) => void
 }) {
   const [level, setLevel] = useState(0)
@@ -52,8 +54,14 @@ export function FamilyDefaults({ familyId, familyName, levels, pieces, sizes, ph
   }, [draft.category_id])
 
   const fields = form ? [...form.common_attributes, ...form.variation_attributes.filter((d) => !['COLOR', 'SIZE', 'GTIN'].includes(d.id))]
-    .filter((d) => !['SELLER_SKU', 'PANTIES_NUMBER_BY_PACK', form.size_grid?.grid_attribute_id, form.size_grid?.row_attribute_id].includes(d.id)
+    .filter((d) => (d.id !== 'MAIN_COLOR' || attributes.some((a) => a.id === 'MAIN_COLOR' && (a.value_id || a.value_name))) && !['SELLER_SKU', 'PANTIES_NUMBER_BY_PACK', 'IS_KIT', form.size_grid?.grid_attribute_id, form.size_grid?.row_attribute_id].includes(d.id)
       && (d.required || d.new_required || d.conditional_required || !d.hidden || ALWAYS.test(d.id))).slice(0, 40) : []
+  const mainColor = form?.variation_attributes.find((d) => d.id === 'MAIN_COLOR')
+  const mainColorOf = (key: string) => draft.option_attributes?.[key]?.find((a) => a.id === 'MAIN_COLOR')
+  const setMainColor = (key: string, v: ChannelAttributeValue) => set({ option_attributes: {
+    ...draft.option_attributes,
+    [key]: [...(draft.option_attributes?.[key] ?? []).filter((a) => a.id !== 'MAIN_COLOR'), ...(v.value_id ? [v] : [])],
+  } })
   const required = fields.filter((d) => d.required || d.new_required)
   const missing = required.filter((d) => !attributes.some((a) => a.id === d.id && (a.value_id || a.value_name)))
 
@@ -77,6 +85,7 @@ export function FamilyDefaults({ familyId, familyName, levels, pieces, sizes, ph
       domain_id: draft.category_id === base.category_id ? null : draft.domain_id ?? null,
       common_attributes: level === 0 ? attributes : attributes.filter((a) => !same(a, base.common_attributes?.find((b) => b.id === a.id))),
       size_attributes: level === 0 ? draft.size_attributes ?? {} : Object.fromEntries(Object.entries(draft.size_attributes ?? {}).filter(([k, v]) => !same(v, base.size_attributes?.[k]))),
+      option_attributes: level === 0 ? draft.option_attributes ?? {} : Object.fromEntries(Object.entries(draft.option_attributes ?? {}).filter(([k, v]) => !same(v, base.option_attributes?.[k]))),
       title_template: draft.title_template === base.title_template ? null : draft.title_template?.trim() || null,
       description_template: draft.description_template === base.description_template ? null : draft.description_template?.trim() || null,
       common_pictures: same(draft.common_pictures, base.common_pictures) ? [] : draft.common_pictures ?? [],
@@ -120,6 +129,14 @@ export function FamilyDefaults({ familyId, familyName, levels, pieces, sizes, ph
           {missing.length > 0 && <p className="text-xs text-warning">Obrigatórios ainda vazios: {missing.map((d) => d.name).join(', ')}.</p>}
           <div className="grid gap-3 sm:grid-cols-3">
             {fields.map((def) => <AttributeInput key={def.id} def={def} value={attributes.find((a) => a.id === def.id)} onChange={setAttribute} />)}
+          </div>
+        </>
+      )}
+      {mainColor && colors.length > 0 && (
+        <>
+          <p className="text-xs font-semibold uppercase text-text-muted">Cor principal no Mercado Livre, por cor do cadastro</p>
+          <div className="grid gap-3 sm:grid-cols-3">
+            {colors.map((c) => <MainColorSelect key={c.id} label={c.name} color={c.name} values={mainColor.values} value={mainColorOf(c.id)} onChange={(v) => setMainColor(c.id, v)} />)}
           </div>
         </>
       )}

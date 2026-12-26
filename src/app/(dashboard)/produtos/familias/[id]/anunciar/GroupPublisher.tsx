@@ -8,6 +8,7 @@ import { Card } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { AttributeInput } from '@/components/channels/channel-listings-panel'
 import { SizeChartPicker } from './SizeChartPicker'
+import { MainColorSelect } from '@/components/channels/main-color-select'
 import { adaptToCategory, fillMissing } from '@/lib/channels/sizeRows'
 import { mergeProfiles, type CatalogProfile } from '@/lib/catalog/offerPlanner'
 import { ProductMediaManager } from '@/app/(dashboard)/produtos/_components/product-media'
@@ -158,7 +159,9 @@ export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
 
   const commonDefs = form
     ? [...form.common_attributes, ...form.variation_attributes.filter((d) => !['COLOR', 'SIZE', 'GTIN'].includes(d.id))]
-      .filter((d) => d.id !== 'SELLER_SKU' && d.id !== 'PANTIES_NUMBER_BY_PACK' && (d.required || d.new_required || d.conditional_required || !d.hidden)).slice(0, 40)
+      .filter((d) => !['SELLER_SKU', 'PANTIES_NUMBER_BY_PACK', 'IS_KIT'].includes(d.id)
+        // Cor principal é por cor (abaixo); só aparece aqui se já houver um valor comum a remover.
+        && (d.id !== 'MAIN_COLOR' || config.common_attributes.some((a) => a.id === 'MAIN_COLOR' && (a.value_id || a.value_name))) && (d.required || d.new_required || d.conditional_required || !d.hidden)).slice(0, 40)
     : []
   const defOf = (id: string) => form?.variation_attributes.find((d) => d.id === id)
   const valueOf = (list: ChannelAttributeValue[] | undefined, id: string) => list?.find((a) => a.id === id)
@@ -421,6 +424,15 @@ export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
             )}
           </>
         )}
+        {defOf('MAIN_COLOR') && activeModality !== 'mixed' && (
+          <div className="grid gap-3 sm:grid-cols-3">
+            {chosenOptions.map((o) => (
+              <MainColorSelect key={o.optionKey} label={`Cor principal · ${o.optionLabel}`} color={o.color} values={defOf('MAIN_COLOR')!.values}
+                value={valueOf(config.option_attributes[o.optionKey], 'MAIN_COLOR')}
+                onChange={(v) => change({ option_attributes: { ...config.option_attributes, [o.optionKey]: withValue(config.option_attributes[o.optionKey], v) } })} />
+            ))}
+          </div>
+        )}
         {grid && (
           <SizeChartPicker key={`${groupId ?? 'new'}-${config.category_id}`} domainId={config.domain_id} grid={grid} productName={config.family_name || options.family.name}
             sizes={chosenSizes.map((x) => ({ sizeId: x.sizeId!, size: x.size! }))} commonAttributes={config.common_attributes} sizeAttributes={config.size_attributes} onChange={change} />
@@ -520,11 +532,11 @@ export function GroupPublisher({ familyId, initialGroupId = null, defaults }: {
                           <span className="font-medium">Última tentativa (histórico):</span> {i.error}
                         </span>
                       )}
-                      {i.state !== 'published' && ['GTIN', 'COLOR', 'SIZE'].filter((id) => defOf(id)).length > 0 && (
+                      {i.state !== 'published' && ['GTIN', 'COLOR', 'MAIN_COLOR', 'SIZE'].filter((id) => defOf(id)).length > 0 && (
                         <details>
                           <summary className="cursor-pointer text-text-muted">ajustar atributos</summary>
                           <div className="grid gap-2 sm:grid-cols-3">
-                            {['COLOR', 'SIZE', 'GTIN'].map((id) => defOf(id)).filter(Boolean).map((d) => (
+                            {['COLOR', 'MAIN_COLOR', 'SIZE', 'GTIN'].map((id) => defOf(id)).filter(Boolean).map((d) => (
                               <AttributeInput key={d!.id} def={d!} value={valueOf(config.item_attributes[String(i.variationId)], d!.id)}
                                 onChange={(v) => change({ item_attributes: { ...config.item_attributes, [String(i.variationId)]: withValue(config.item_attributes[String(i.variationId)], v) } })} />
                             ))}

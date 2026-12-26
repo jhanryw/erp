@@ -6,13 +6,13 @@
  * Uma oferta = um channel_listing_group. Rascunho = oferta ainda não publicada.
  */
 import {
-  applyPriceOperation, attributeText, mergeProfiles, planOffers, renderTemplate, LISTING_TYPES,
+  applyPriceOperation, attributeText, mergeProfiles, planOffers, renderTemplate, withColorDefaults, LISTING_TYPES,
   type OfferSelection, type PlannedOffer, type PriceOperation,
 } from '@/lib/catalog/offerPlanner'
 import { emptyConfig, groupingState, partitionKeyOf, picturesForItem, attributesForItem, effectivePictureConfig, freezePublishedPictures, type GroupAttribute, type GroupConfig, type GroupingState, type GroupModality, type ItemState } from '@/lib/channels/grouping'
 import { loadProfiles, type FamilyProfiles } from '@/services/catalog/catalogCommercial.service'
 import {
-  createSupabaseGroupsRepo, loadGroupFamily, loadGroupPhotos, loadOfferCategory, offerConditionalRequired, publishListingGroup, sizeGridRequired, saveListingGroup, deleteListingGroup,
+  createSupabaseGroupsRepo, getListingGroup, loadGroupFamily, loadGroupPhotos, loadOfferCategory, offerConditionalRequired, publishListingGroup, sizeGridRequired, saveListingGroup, deleteListingGroup,
   type GroupItemRow, type GroupRow, type ListingGroupsDeps,
 } from './listingGroups.service'
 import {
@@ -98,6 +98,8 @@ export interface OfferItem {
   /** Observação do canal que não impediu a operação. */
   warning: string | null
   listingId: number | null
+  /** Vínculo interno de uma tentativa sem anúncio no canal; é reaproveitado na próxima. */
+  draftListingId: number | null
 }
 
 export interface OfferRow {
@@ -153,6 +155,7 @@ export async function listOffers(companyId: number, deps: CatalogOffersDeps = {}
         outOfStock: expected < 1,
         outdated: published && (Boolean(l!.stock_sync_pending) || l!.synced_quantity !== expected),
         error: error && !error.startsWith('aviso:') ? error : null, warning: error?.startsWith('aviso:') ? error : null, listingId: published ? l!.id : null,
+        draftListingId: !published && l ? l.id : null,
       }
     })
     const externalGroup = new Map(listings.map((l) => [l.external_listing_id, l.external_group_id]))
@@ -187,7 +190,7 @@ export type BulkAction =
   | { type: 'retry' }
   /** Aplica a galeria atual do kit/família e reenvia as fotos dos publicados. */
   | { type: 'pictures' }
-  | { type: 'attributes'; attributes: GroupAttribute[] }
+  | { type: 'attributes'; attributes: GroupAttribute[]; color?: string | null }
   | { type: 'price'; operation: PriceOperation }
   /** Aplica os padrões atuais da família (categoria, atributos, fotos) a rascunhos. */
   | { type: 'apply_defaults' }
@@ -267,7 +270,21 @@ export async function runBulk(
     if (action.type === 'publish') {
       if (group.provider !== 'mercadolivre') { say(offer, 'oferta', false, 'Sem integração para publicar neste canal.'); continue }
       if (!drafts.length) { say(offer, 'oferta', true, 'Nada a publicar.'); continue }
-      if (options.preview) { say(offer, 'oferta', true, `${drafts.length} item(ns) a publicar.`); continue }
+      if (options.preview) {
+        // Pendências de AGORA (o erro gravado na última tentativa é só histórico).
+        try {
+          const view = await getListingGroup(session.companyId, offer.id, deps)
+          if (view.errors.length) { say(offer, 'oferta', false, view.errors.join(' ')); continue }
+          for (const d2 of drafts) {
+            const item = view.items.find((x) => x.id === d2.itemId)
+            if (!item) continue
+            say(offer, item.sku, item.blockers.length === 0, item.blockers.length
+              ? `Pendência atual: ${item.blockers.join(' ')}`
+              : `Apta para publicar.${item.warnings.length ? ` Avisos: ${item.warnings.join(' ')}` : ''}`)
+          }
+        } catch (err) { say(offer, 'oferta', false, err instanceof Error ? err.message : 'Falha.') }
+        continue
+      }
       await publish(drafts.map((i) => i.itemId))
     } else if (action.type === 'pause' || action.type === 'activate' || action.type === 'sync' || action.type === 'close') {
       if (!published.length) { say(offer, 'oferta', false, 'Não há anúncios publicados.'); continue }
@@ -324,13 +341,32 @@ export async function runBulk(
       if (changed) await d.groups.update(session.companyId, offer.id, { config: { ...next, published_pictures: sent } })
       if (drafts.length) say(offer, 'rascunhos', true, 'Galeria aplicada.')
     } else if (action.type === 'attributes') {
-      const map = new Map([...config.common_attributes, ...action.attributes].map((a) => [a.id, a]))
-      if (options.preview) { say(offer, 'oferta', true, `${action.attributes.map((a) => `${a.id}: ${a.value_name ?? a.value_id}`).join(' · ')} em ${published.length} publicado(s) e ${drafts.length} rascunho(s)`); continue }
-      for (const i of published) await content(i, { attributes: action.attributes }, 'Atributos enviados.')
+      // Com `color`, vale só para aquela cor/composição da oferta; sem, para todas.
+      const rows = await d.groups.items(session.companyId, offer.id)
+      const inColor = (i: OfferItem) => !action.color || i.option.localeCompare(action.color, 'pt-BR', { sensitivity: 'base' }) === 0
+      const optionKeys = new Set(targets.filter(inColor).map((i) => rows.find((r) => r.id === i.itemId)!.option_key))
+      const scopedPublished = published.filter(inColor)
+      const scopedDrafts = drafts.filter(inColor)
+      if (!optionKeys.size) { say(offer, 'oferta', true, `Nada da cor "${action.color}" nesta oferta.`); continue }
+      const values = action.attributes.map((a) => `${a.id}: ${a.value_name ?? a.value_id}`).join(' · ')
+      if (options.preview) { say(offer, 'oferta', true, `${values}${action.color ? ` (somente ${action.color})` : ''} em ${scopedPublished.length} publicado(s) e ${scopedDrafts.length} rascunho(s)`); continue }
+      for (const i of scopedPublished) await content(i, { attributes: action.attributes }, 'Atributos enviados.')
       // A configuração acompanha o que foi aceito; com falha, continua como estava.
       if (!results.some((r) => r.groupId === offer.id && !r.ok)) {
-        await d.groups.update(session.companyId, offer.id, { config: { ...config, common_attributes: [...map.values()] } })
-        if (drafts.length) say(offer, 'rascunhos', true, 'Atributos atualizados.')
+        const ids = new Set(action.attributes.map((a) => a.id))
+        const without = (list: GroupAttribute[] | undefined) => (list ?? []).filter((a) => !ids.has(a.id))
+        const variations = new Set(rows.filter((r) => optionKeys.has(r.option_key)).map((r) => String(r.product_variation_id)))
+        const next: GroupConfig = {
+          ...config,
+          // O ajuste mais específico venceria o valor novo: sai de cena.
+          item_attributes: Object.fromEntries(Object.entries(config.item_attributes).map(([k, v]) => [k, variations.has(k) ? without(v) : v])),
+          option_attributes: action.color
+            ? { ...config.option_attributes, ...Object.fromEntries([...optionKeys].map((k) => [k, [...without(config.option_attributes[k]), ...action.attributes]])) }
+            : Object.fromEntries(Object.entries(config.option_attributes).map(([k, v]) => [k, without(v)])),
+          common_attributes: action.color ? config.common_attributes : [...without(config.common_attributes), ...action.attributes],
+        }
+        await d.groups.update(session.companyId, offer.id, { config: next })
+        if (scopedDrafts.length) say(offer, 'rascunhos', true, 'Atributos atualizados.')
       }
     } else if (action.type === 'price') {
       const nextPrices = { ...config.item_prices }
@@ -410,6 +446,7 @@ export async function runBulk(
         const next: GroupConfig = {
           ...base, description, category_id: categoryId, domain_id: p.domain_id ?? config.domain_id,
           common_attributes: [...attributes.values()],
+          option_attributes: withColorDefaults(config.option_attributes, p.option_attributes, config.option_keys),
           size_attributes: chartId ? dropForeignRows(merged, chartId, grid?.row_attribute_id).next : merged,
           common_pictures: p.common_pictures?.length ? p.common_pictures : config.common_pictures,
           keep_own_pictures: p.common_pictures?.length ? true : config.keep_own_pictures,

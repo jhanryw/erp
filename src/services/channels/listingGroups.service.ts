@@ -19,16 +19,16 @@ import {
 import { suggestAttributeValues, validatePictureUrls } from '@/lib/integrations/mercadolivre/listingPayload'
 import { checkConditionalAttributes, getCategoryAttributes, getCategoryDetails, type AttributeDefinition } from '@/lib/integrations/mercadolivre/catalog'
 import { detectSizeGrid } from '@/lib/integrations/mercadolivre/sizeCharts'
+import { MAIN_COLOR, resolveMainColor } from '@/lib/integrations/mercadolivre/mainColor'
+import { applyKitAttributes, IS_KIT_ATTRIBUTE, PACK_ATTRIBUTE } from '@/lib/integrations/mercadolivre/kitAttributes'
 import { rowBelongsToChart } from '@/lib/channels/sizeRows'
 import { resolveProductShippingDimensions } from '@/services/catalog/shippingDimensions'
 import { loadEntityPictures, type ProductPicture } from '@/services/catalog/productPictures'
 import { loadFamilyCatalog } from '@/services/catalog/familyCatalog.service'
 import {
-  ListingError, assertPublishAllowed, normalizeOfferKey, publishListings, resolveDeps,
+  ListingError, assertAccountCanList, assertPublishAllowed, normalizeOfferKey, publishListings, resolveDeps,
   type ChannelContext, type ListingRow, type ListingsServiceDeps, type ProductSource, type PublishOutcome,
 } from './listings.service'
-
-const PACK_ATTRIBUTE = 'PANTIES_NUMBER_BY_PACK'
 
 export interface GroupRow {
   id: number
@@ -185,7 +185,7 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
   const warnings: string[] = []
   if (ctx.provider !== 'mercadolivre') errors.push('Publicação agrupada disponível apenas para o Mercado Livre nesta etapa.')
   else if (ctx.model !== 'user_products') errors.push('Esta conta usa o modelo legado do Mercado Livre: o agrupamento por variações não está implementado. Publique os produtos individualmente.')
-  try { assertPublishAllowed(ctx) } catch (err) { errors.push((err as Error).message) }
+  try { assertPublishAllowed(ctx); assertAccountCanList(ctx) } catch (err) { errors.push((err as Error).message) }
   if (config.max_quantity != null && config.max_quantity < 1) errors.push('O teto de quantidade precisa ser pelo menos 1.')
 
   let category: GroupCategory | null = null
@@ -205,6 +205,19 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
     }
   }
   if (itemRows.length === 0) errors.push('Nenhuma combinação selecionada.')
+
+  const hasPublished = itemRows.some((i) => listings.some((l) => l.product_variation_id === i.product_variation_id && l.offer_key === offerKey && l.external_listing_id))
+  const sentNames = [...new Set(options.map((o) => familyNameFor(group.mode, config, o.key, o.label)))]
+  // Cor no nome é permitida em oferta de uma cor só (com várias, validateFamilyNames já bloqueia).
+  // O canal também acrescenta a cor ao título, então avisa da possível repetição.
+  for (const color of group.mode === 'grouped' ? selectedColors : []) {
+    if (!sentNames.some((n) => containsTerm(n, color))) continue
+    warnings.push(`O nome contém a cor "${color}". O Mercado Livre também acrescenta a cor ao título e ela pode aparecer duas vezes.`)
+  }
+  if (group.pieces > 1) {
+    const quantity = String(group.pieces)
+    if (!hasPublished && sentNames.some((n) => !containsTerm(n, quantity))) errors.push(`O nome do kit precisa informar a quantidade (ex.: "Kit ${quantity} …").`)
+  }
 
   const sizeGrid = category ? detectSizeGrid(category.attributes) : null
   const payloads: Prepared['payloads'] = new Map()
@@ -240,6 +253,24 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
       }
     }
     let requiredAttributeIds: string[] = []
+    let invalidMainColor: string | null = null
+    const mainColor = category?.attributes.find((a) => a.id === MAIN_COLOR)
+    if (mainColor && !published) {
+      if (c?.modality === 'mixed' && ![...common, ...specific].some((a) => a.id === MAIN_COLOR && filled(a))) {
+        specific.push({ id: MAIN_COLOR, value_name: 'Multicolorido' })
+      }
+      for (const list of [common, specific]) {
+        const at = list.findIndex((a) => a.id === MAIN_COLOR && filled(a))
+        if (at < 0) continue
+        const { value, converted } = resolveMainColor(list[at], mainColor.values)
+        const informed = list[at].value_name ?? list[at].value_id
+        if (!value) invalidMainColor = `Cor principal "${informed}" não é aceita pelo Mercado Livre. Escolha uma da lista: ${mainColor.values.map((v) => v.name).join(', ')}.`
+        else {
+          list[at] = value
+          if (converted) itemWarnings.push(`Cor principal enviada como "${value.value_name}" (cadastro: "${informed}").`)
+        }
+      }
+    }
 
     if (!published) {
       if (!c || !source) blockers.push('Variação não encontrada na família.')
@@ -255,7 +286,15 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
           blockers.push('A foto principal mostra uma unidade, não o kit. Use uma foto do kit ou confirme o uso.')
         }
 
+        if (invalidMainColor) blockers.push(invalidMainColor)
         if (category) {
+          const kit = applyKitAttributes([...common, ...specific], source, config.category_id!)
+          if (kit.error) blockers.push(kit.error)
+          for (const a of [...common, ...specific]) {
+            if (/^SELLER_PACKAGE_(HEIGHT|WIDTH|LENGTH|WEIGHT)$/.test(a.id) && filled(a) && !/^\d+([.,]\d+)?\s*(cm|g|kg|mm|m)$/i.test((a.value_name ?? '').trim())) {
+              blockers.push(`${a.id}: informe o número com a unidade (ex.: ${a.id.endsWith('WEIGHT') ? '200 g' : '20 cm'}).`)
+            }
+          }
           const all = [...common, ...specific]
           if (c.modality === 'mixed' && all.some((a) => ['COLOR', 'MAIN_COLOR'].includes(a.id) && colors.some((color) => containsTerm(a.value_name ?? '', color)))) {
             blockers.push('Kit sortido não pode informar uma cor específica.')
@@ -268,7 +307,7 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
           }
           requiredAttributeIds = [...ids]
           const have = new Set(all.filter(filled).map((a) => a.id.toUpperCase()))
-          if (group.pieces > 1) have.add(PACK_ATTRIBUTE) // o núcleo preenche com a quantidade de peças do kit
+          if (group.pieces > 1) { have.add(PACK_ATTRIBUTE); have.add(IS_KIT_ATTRIBUTE) } // o núcleo preenche com a composição do kit
           have.add('SELLER_SKU')
           if (have.has('EMPTY_GTIN_REASON')) have.add('GTIN')
           const missingIds = requiredAttributeIds.filter((id) => !have.has(id))
@@ -287,9 +326,10 @@ async function prepare(companyId: number, groupId: number, d: Resolved): Promise
           && l.listing_type_id === config.listing_type_id && (l.external_listing_id || l.local_status === 'publishing'))
         if (duplicate && !config.allow_duplicate) blockers.push(`Já existe anúncio desta variação com o mesmo tipo (oferta "${duplicate.offer_key}"): o Mercado Livre pode recusar ou penalizar o duplicado. Marque "permitir duplicado" se quiser tentar.`)
 
-        const dims = resolveProductShippingDimensions(source.physical, variation?.physical ?? null)
-        if (dims.weightKg == null || dims.dimensionsPartial || dims.lengthCm == null) {
-          itemWarnings.push('Peso/dimensões do kit não cadastrados (nunca são calculados multiplicando a unidade).')
+        // O Mercado Livre recebe o pacote pelos atributos SELLER_PACKAGE_* (não pelo cadastro do produto).
+        const pack = [...common, ...specific].filter((a) => /^SELLER_PACKAGE_(HEIGHT|WIDTH|LENGTH|WEIGHT)$/.test(a.id) && filled(a)).length
+        if (pack < 4) {
+          itemWarnings.push(`Pacote de envio ${pack ? 'incompleto' : 'não informado'} (altura, largura, comprimento e peso do pacote final; nunca são calculados multiplicando a unidade).`)
         }
       }
     }
@@ -503,7 +543,7 @@ export async function publishListingGroup(
         }, { ...d.listings, resolveChannel: async () => ctx })
         outcome = res.results[0]
       } catch (err) {
-        if (err instanceof ListingError && (err.code === 'real_account_blocked' || err.code === 'needs_reauth')) throw err
+        if (err instanceof ListingError && (err.code === 'real_account_blocked' || err.code === 'needs_reauth' || err.code === 'account_blocked')) throw err
         outcome = { productVariationId: item.variationId, status: 'failed', reason: 'channel_error', message: err instanceof Error ? err.message : 'Falha inesperada.' }
       }
     }
@@ -522,7 +562,7 @@ export async function publishListingGroup(
     }
 
     consecutive = outcome.status === 'failed' && outcome.reason === 'channel_error' ? consecutive + 1 : 0
-    if ((outcome.status === 'failed' && outcome.reason === 'needs_reauth') || consecutive >= 3) return { results, stopped: true }
+    if ((outcome.status === 'failed' && (outcome.reason === 'needs_reauth' || outcome.reason === 'account_blocked')) || consecutive >= 3) return { results, stopped: true }
   }
   return { results, stopped: false }
 }

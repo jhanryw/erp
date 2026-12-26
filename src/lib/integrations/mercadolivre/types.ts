@@ -16,6 +16,8 @@ export interface MercadoLivreMe {
   country_id?: string
   permalink?: string
   tags?: string[]
+  /** Permissões da conta; `list.allow=false` impede criar anúncios. */
+  status?: { list?: { allow?: boolean; codes?: string[] } }
   first_name?: string
   last_name?: string
 }
