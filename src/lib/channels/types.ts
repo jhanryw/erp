@@ -145,9 +145,18 @@ export interface ChannelAdapter {
  * que o canal diga outra coisa; sem estoque ('out_of_stock') não é pausa
  * manual — o anúncio continua 'active' localmente.
  */
+/**
+ * Pausa feita pelo vendedor direto no canal. O Mercado Livre devolve
+ * sub_status ['paused_by_seller'] ou VAZIO; pausas do próprio canal trazem o
+ * motivo (out_of_stock, picture_download_pending, moderação…) e não contam.
+ */
+export function isSellerPause(externalStatus: string | null, externalSubStatus: string[]): boolean {
+  return externalStatus === 'paused' && (externalSubStatus.length === 0 || externalSubStatus.includes('paused_by_seller'))
+}
+
 export function resolveLocalStatus(current: ListingLocalStatus, externalStatus: string | null, externalSubStatus: string[]): ListingLocalStatus {
   if (externalStatus === 'closed') return 'closed'
   if (current === 'paused') return 'paused'
-  if (externalStatus === 'paused' && externalSubStatus.includes('paused_by_seller')) return 'paused'
+  if (isSellerPause(externalStatus, externalSubStatus)) return 'paused'
   return current === 'publishing' || current === 'draft' || current === 'error' ? 'active' : current
 }

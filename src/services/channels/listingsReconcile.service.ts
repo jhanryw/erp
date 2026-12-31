@@ -25,7 +25,7 @@ import { isForeignListing } from './accountIdentity'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { logMercadoLivre } from '@/lib/integrations/mercadolivre/log'
 import { isMercadoLivreError } from '@/lib/integrations/mercadolivre/errors'
-import type { ChannelAdapter, ChannelFetchResult, ChannelListingSnapshot, ListingLocalStatus } from '@/lib/channels/types'
+import { isSellerPause, type ChannelAdapter, type ChannelFetchResult, type ChannelListingSnapshot, type ListingLocalStatus } from '@/lib/channels/types'
 import {
   externalPriceTransition,
   offerKnownPrice,
@@ -45,6 +45,8 @@ export interface ReconcileRepo {
   claim(limit: number, minAgeSeconds: number): Promise<ListingRow[]>
   /** Grava só se a linha não mudou desde o claim (updated_at). */
   updateGuarded(companyId: number, listingId: number, expectedUpdatedAt: string | undefined, patch: Partial<ListingRow>): Promise<boolean>
+  /** Vínculos vivos de um anúncio do canal (notificação do tópico items). */
+  findByExternalId?(companyId: number, integrationId: number, externalListingId: string): Promise<ListingRow[]>
 }
 
 export interface PeriodicReconcileDeps {
@@ -89,14 +91,14 @@ export function describeExternalStatus(status: string | null, sub: string[]): st
  * fora, sem nunca "corrigir" o canal.
  *   closed                    → closed
  *   active                    → active (inclusive reativado direto no canal)
- *   paused + paused_by_seller → paused (pausado direto no canal)
+ *   paused sem motivo ou paused_by_seller → paused (pausado direto no canal)
  *   paused por falta de estoque / moderação / revisão → mantém o local
  *   (o canal é que está bloqueando; divergência fica visível na UI)
  */
 export function reconcileLocalStatus(current: ListingLocalStatus, status: string | null, sub: string[]): ListingLocalStatus {
   if (status === 'closed') return 'closed'
   if (status === 'active') return 'active'
-  if (status === 'paused' && sub.includes('paused_by_seller')) return 'paused'
+  if (isSellerPause(status, sub)) return 'paused'
   return current
 }
 
@@ -267,6 +269,41 @@ export async function runPeriodicListingReconcile(
   return result
 }
 
+/**
+ * Notificação `items`: relê UM anúncio e aplica a mesma regra do job periódico.
+ * Somente leitura no canal. Anúncio sem vínculo no Qarvon é ignorado.
+ */
+export async function reconcileNotifiedItem(
+  companyId: number,
+  integrationId: number,
+  externalListingId: string,
+  deps: PeriodicReconcileDeps = {},
+): Promise<{ updated: number }> {
+  const repo = deps.repo ?? createSupabaseReconcileRepo()
+  const rows = (await repo.findByExternalId!(companyId, integrationId, externalListingId))
+    .filter((r) => r.local_status === 'active' || r.local_status === 'paused')
+  if (rows.length === 0) return { updated: 0 }
+
+  const defaults = deps.resolveChannel && deps.adapterFor ? null : resolveDeps()
+  const ctx = await (deps.resolveChannel ?? defaults!.resolveChannel)(companyId)
+  const own = rows.filter((r) => r.integration_id === ctx.integrationId && !isForeignListing(r, ctx))
+  if (own.length === 0) return { updated: 0 }
+
+  const snap = await (deps.adapterFor ?? defaults!.adapterFor)(ctx).fetchListing({ externalListingId })
+  if (snap.sellerId && snap.sellerId !== ctx.sellerId) return { updated: 0 }
+
+  const nowIso = (deps.now ?? (() => new Date()))().toISOString()
+  let updated = 0
+  for (const row of own) {
+    const { patch, changed } = reconcilePatch(row, snap, nowIso)
+    const ok = await repo.updateGuarded(companyId, row.id, row.updated_at, { ...patch, last_reconciled_at: nowIso, last_reconcile_error: null })
+    if (!ok) continue
+    updated++
+    if (changed) log(ctx, 'periodic_reconciled', { listing_id: row.id, external_listing_id: externalListingId, reason: 'notification' })
+  }
+  return { updated }
+}
+
 export function createSupabaseReconcileRepo(): ReconcileRepo {
   const admin = createAdminClient() as any
   return {
@@ -281,6 +318,12 @@ export function createSupabaseReconcileRepo(): ReconcileRepo {
       const { data, error } = await q.select('id')
       if (error) throw new Error(`Falha ao gravar reconciliação: ${error.message}`)
       return Array.isArray(data) && data.length === 1
+    },
+    async findByExternalId(companyId, integrationId, externalListingId) {
+      const { data, error } = await admin.from('channel_listings').select('*')
+        .eq('company_id', companyId).eq('integration_id', integrationId).eq('external_listing_id', externalListingId)
+      if (error) throw new Error(`Falha ao buscar anúncio: ${error.message}`)
+      return (data ?? []) as ListingRow[]
     },
   }
 }

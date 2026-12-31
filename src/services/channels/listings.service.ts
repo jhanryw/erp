@@ -23,6 +23,7 @@ import { SELLER_ID_KEY, isForeignListing } from './accountIdentity'
 import { randomUUID } from 'node:crypto'
 import { createAdminClient } from '@/lib/supabase/admin'
 import {
+  isSellerPause,
   resolveLocalStatus,
   type ChannelAdapter,
   type ChannelAttributeValue,
@@ -656,7 +657,8 @@ function snapshotPatch(row: ListingRow, snap: ChannelListingSnapshot, localStatu
 
 /**
  * Sincronização manual: envia quantidade ABSOLUTA atual (camada central) e,
- * se mudou, o preço. Nunca altera a pausa manual.
+ * se mudou, o preço. Nunca altera a pausa manual: com o anúncio pausado pelo
+ * vendedor NÃO envia quantidade (no ML, zerar e repor o estoque pode reativá-lo).
  */
 export async function syncListing(
   companyId: number,
@@ -684,7 +686,10 @@ export async function syncListing(
   try {
     // 1. Estoque (absoluto, camada central) — nunca carrega preço. A resposta
     //    do canal traz o preço ATUAL do item: é a observação do passo 2.
-    let snap = await adapter.updateQuantity(refOf(row), quantity)
+    // O estado é lido AGORA no canal: a pausa pode ter sido feita fora do ERP.
+    const live = await adapter.fetchListing(refOf(row))
+    const held = isSellerPause(live.externalStatus, live.externalSubStatus) || (live.externalStatus === 'paused' && row.local_status === 'paused')
+    let snap = held ? live : await adapter.updateQuantity(refOf(row), quantity)
     warnings.push(...snap.warnings)
     if (snap.price == null) snap = await adapter.fetchListing(refOf(row))
     const observed = snap.price
@@ -719,7 +724,7 @@ export async function syncListing(
     await d.repo.update(companyId, listingId, {
       ...snapshotPatch(row, snap),
       ...patch,
-      synced_quantity: quantity,
+      ...(held ? {} : { synced_quantity: quantity }),
       last_synced_at: nowIso,
       last_error: warnings.length ? `aviso: ${[...new Set(warnings)].join(' | ')}` : null,
     })
@@ -1076,9 +1081,14 @@ export async function activateListing(companyId: number, listingId: number, deps
   if (!product || !variation || !product.active || !variation.active) {
     throw new ListingError('manual_disabled', 'Reative o produto/variação no Qarvon antes de reativar o anúncio.')
   }
-  const snap = await d.adapterFor(ctx).activateListing(refOf(row))
+  // A pausa não recebeu estoque: envia o saldo atual antes de reativar.
+  const info = (await d.availability(companyId, [row.product_variation_id])).get(row.product_variation_id)
+  const quantity = capListingQuantity(resolveListingQuantity(info), row.max_quantity)
+  const adapter = d.adapterFor(ctx)
+  await adapter.updateQuantity(refOf(row), quantity)
+  const snap = await adapter.activateListing(refOf(row))
   // Sem estoque o canal pode manter pausado por out_of_stock — isso NÃO é pausa manual.
-  await d.repo.update(companyId, listingId, { ...snapshotPatch(row, snap, 'active'), last_error: null })
+  await d.repo.update(companyId, listingId, { ...snapshotPatch(row, snap, 'active'), synced_quantity: quantity, last_error: null })
   channelLog(ctx, 'activated', { listing_id: listingId, external_listing_id: row.external_listing_id })
   return (await d.repo.get(companyId, listingId))!
 }

@@ -6,7 +6,7 @@
  *   validate    POST /items/validate (204 = ok; 400 com cause[] error/warning — nada é criado)
  *   publish     POST /items (+ POST /items/{id}/description, + GET /user-products/{id} p/ family_id)
  *   fetch       GET  /items/{id}
- *   fetch lote  GET  /items?ids=A,B,…  (multiget, até 20 por chamada; erro por item)
+ *   fetch lote  GET  /items/bulk?ids=A,B,…  (até 20 por chamada; erro por item em status_code)
  *   price       PUT  /items/{id} {price}
  *   quantity    PUT  /items/{id} {available_quantity}   (0 → ML pausa com out_of_stock e reativa ao repor)
  *   pause       PUT  /items/{id} {status:'paused'}      (paused_by_seller: nunca reativa sozinho)
@@ -28,7 +28,7 @@ export interface MercadoLivreAdapterContext {
   deps?: MercadoLivreRequestDeps
 }
 
-/** Limite documentado do multiget GET /items?ids=. */
+/** Limite documentado da leitura em lote GET /items/bulk?ids=. */
 const MULTIGET_MAX = 20
 
 export function createMercadoLivreAdapter(ctx: MercadoLivreAdapterContext): ChannelAdapter {
@@ -108,14 +108,15 @@ export function createMercadoLivreAdapter(ctx: MercadoLivreAdapterContext): Chan
       const ids = [...new Set(externalListingIds)]
       for (let i = 0; i < ids.length; i += MULTIGET_MAX) {
         const chunk = ids.slice(i, i + MULTIGET_MAX)
-        const res = await call<Array<{ code?: number; body?: Record<string, unknown> }>>('GET', '/items', undefined, { ids: chunk.join(',') })
+        // GET /items?ids= foi descontinuado (410); o substituto troca `code` por `status_code`.
+        const res = await call<Array<{ id?: string; status_code?: number; body?: Record<string, unknown> }>>('GET', '/items/bulk', undefined, { ids: chunk.join(',') })
         const rows = Array.isArray(res.data) ? res.data : []
         chunk.forEach((id, idx) => {
           // Casamento pelo id do corpo; itens com erro (sem id) pela posição — o ML preserva a ordem de ids.
-          const r = rows.find((x) => x?.body?.id != null && String(x.body.id) === id)
-            ?? (rows.length === chunk.length && rows[idx]?.code !== 200 ? rows[idx] : undefined)
-          if (r && r.code === 200 && r.body) out.push({ externalListingId: id, snapshot: parseItem(r.body), error: null })
-          else out.push({ externalListingId: id, snapshot: null, error: { status: r?.code ?? null, message: String((r?.body as Record<string, unknown> | undefined)?.message ?? 'item não retornado pelo canal') } })
+          const r = rows.find((x) => String(x?.body?.id ?? x?.id ?? '') === id)
+            ?? (rows.length === chunk.length && rows[idx]?.status_code !== 200 ? rows[idx] : undefined)
+          if (r && r.status_code === 200 && r.body) out.push({ externalListingId: id, snapshot: parseItem(r.body), error: null })
+          else out.push({ externalListingId: id, snapshot: null, error: { status: r?.status_code ?? null, message: String((r?.body as Record<string, unknown> | undefined)?.message ?? 'item não retornado pelo canal') } })
         })
       }
       return out

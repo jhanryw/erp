@@ -847,6 +847,20 @@ describe('sincronização, pausa e reativação', () => {
     expect(repo.rows[0]).toMatchObject({ local_status: 'active', external_status: 'active' })
   })
 
+  it('22b. pausado direto no canal: zerar e repor o estoque não toca no anúncio', async () => {
+    const row = await published()
+    const item = api.item(row.external_listing_id!)!
+    item.status = 'paused'
+    item.sub_status = []
+    const sent = item.available_quantity
+    for (const qty of [0, 10]) {
+      availability.set(11, { sellable_quantity: qty, manual_enabled: true })
+      await syncListing(COMPANY, row.id, deps())
+    }
+    expect(item).toMatchObject({ status: 'paused', available_quantity: sent })
+    expect(repo.rows[0]).toMatchObject({ local_status: 'paused', external_status: 'paused' })
+  })
+
   it('23. preço ignorado pela automação do ML → aviso registrado, last_sent_price não finge sucesso', async () => {
     const row = await published()
     api.priceAutomation = true

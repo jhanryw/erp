@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest'
-import { runPeriodicListingReconcile, describeExternalStatus, type PeriodicReconcileDeps, type ReconcileRepo } from './listingsReconcile.service'
+import { reconcileNotifiedItem, runPeriodicListingReconcile, describeExternalStatus, type PeriodicReconcileDeps, type ReconcileRepo } from './listingsReconcile.service'
 import { ListingError, toListingView, type ChannelContext, type ListingRow } from './listings.service'
 import { createMercadoLivreAdapter } from '@/lib/integrations/mercadolivre/adapter'
 import { setMercadoLivreLogSink } from '@/lib/integrations/mercadolivre/log'
@@ -140,6 +140,27 @@ describe('reconciliação periódica canal → Qarvon (somente leitura)', () => 
     expect(writes()).toHaveLength(0)
   })
 
+  it('C3b. pausa feita no painel do ML sem sub_status vira pausa local; pausa do sistema não', async () => {
+    const manual = mkRow(mkItem({ status: 'paused', sub_status: [] }))
+    const system = mkRow(mkItem({ status: 'paused', sub_status: ['picture_download_pending'] }))
+    await runPeriodicListingReconcile({}, deps())
+    expect(row(manual.id).local_status).toBe('paused')
+    expect(row(system.id).local_status).toBe('active')
+    expect(writes()).toHaveLength(0)
+  })
+
+  it('C3c. notificação items relê só o anúncio avisado, sem escrever no canal', async () => {
+    const target = mkRow(mkItem({ status: 'paused', sub_status: [] }))
+    const other = mkRow(mkItem({ status: 'closed' }))
+    const d = deps()
+    d.repo!.findByExternalId = async (_c, _i, ext) => repo.rows.filter((r) => r.external_listing_id === ext)
+    expect(await reconcileNotifiedItem(row(target.id).company_id, integrationId, row(target.id).external_listing_id!, d)).toEqual({ updated: 1 })
+    expect(row(target.id).local_status).toBe('paused')
+    expect(row(other.id).local_status).toBe('active')
+    expect(await reconcileNotifiedItem(row(target.id).company_id, integrationId, 'MLB000', d)).toEqual({ updated: 0 })
+    expect(writes()).toHaveLength(0)
+  })
+
   it('C4. pausa por falta de estoque (ML) não vira pausa manual local', async () => {
     const r = mkRow(mkItem({ status: 'paused', sub_status: ['out_of_stock'], available_quantity: 0 }), { synced_quantity: 0 })
     await runPeriodicListingReconcile({}, deps())
@@ -188,7 +209,7 @@ describe('reconciliação periódica canal → Qarvon (somente leitura)', () => 
 
   it('C8. falha de transporte do canal para uma empresa → erro nos anúncios dela, sem exceção no job', async () => {
     const r = mkRow(mkItem())
-    api.overrides.push({ match: (m, u) => m === 'GET' && u.pathname === '/items', response: () => new Response('{"message":"boom"}', { status: 503 }) })
+    api.overrides.push({ match: (m, u) => m === 'GET' && u.pathname === '/items/bulk', response: () => new Response('{"message":"boom"}', { status: 503 }) })
     const res = await runPeriodicListingReconcile({}, deps())
     expect(res).toMatchObject({ reconciled: 0, failed: 1 })
     expect(row(r.id).last_reconcile_error).toMatch(/503|retryable|boom/)

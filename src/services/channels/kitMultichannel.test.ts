@@ -27,6 +27,7 @@ function setup() {
       provider: target?.provider ?? 'mercadolivre', integrationId: target?.integrationId ?? 1, companyId: 1, isTestAccount: true,
     }),
     adapterFor: (ctx: { provider: string }) => ({
+      fetchListing: async () => snapshot,
       updateQuantity: async (_ref: unknown, q: number) => { calls.push(`${ctx.provider}:${q}`); return snapshot },
       pauseListing: async () => { calls.push(`${ctx.provider}:pause`); return snapshot },
       activateListing: async () => { calls.push(`${ctx.provider}:activate`); return snapshot },

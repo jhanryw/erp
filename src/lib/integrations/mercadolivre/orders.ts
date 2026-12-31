@@ -155,7 +155,9 @@ export async function fetchBillingOrder(ctx: Ctx, orderId: string): Promise<MlBi
 }
 
 /** Recurso da notificação → id do pedido (orders_v2) ou do envio (shipments). */
-export function parseNotificationResource(topic: string, resource: string): { kind: 'order' | 'shipment'; id: string } | null {
+export function parseNotificationResource(topic: string, resource: string): { kind: 'order' | 'shipment' | 'item'; id: string } | null {
+  const item = resource.match(/^\/items\/([A-Z]{3}\d+)$/)
+  if (topic === 'items' && item) return { kind: 'item', id: item[1] }
   const order = resource.match(/^\/orders\/(\d+)$/)
   if ((topic === 'orders_v2' || topic === 'orders') && order) return { kind: 'order', id: order[1] }
   const ship = resource.match(/^\/shipments\/(\d+)$/)

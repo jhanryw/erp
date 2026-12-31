@@ -29,7 +29,7 @@ describe('notificação do ML', () => {
     expect(await enqueueMercadoLivreNotification(n, { repo, expectedApplicationId: '5503910054141466' })).toBe('queued')
     expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ provider: 'mercadolivre', externalAccountId: '555', dedupKey: 'orders_v2:/orders/2000001' }))
     expect(await enqueueMercadoLivreNotification(n, { repo, expectedApplicationId: '999' })).toBe('wrong_application')
-    expect(await enqueueMercadoLivreNotification({ ...n, topic: 'items', resource: '/items/MLB1' }, { repo })).toBe('ignored_topic')
+    expect(await enqueueMercadoLivreNotification({ ...n, topic: 'items', resource: '/orders/1' }, { repo })).toBe('ignored_topic')
     expect(await enqueueMercadoLivreNotification({ ...n, topic: 'payments', resource: '/collections/1' }, { repo })).toBe('ignored_topic')
     enqueue.mockResolvedValueOnce({ result: 'coalesced', event_id: 1 })
     expect(await enqueueMercadoLivreNotification(n, { repo })).toBe('coalesced')

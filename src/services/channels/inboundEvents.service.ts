@@ -11,6 +11,7 @@
 import { createAdminClient } from '@/lib/supabase/admin'
 import { isMercadoLivreError } from '@/lib/integrations/mercadolivre/errors'
 import { parseNotificationResource } from '@/lib/integrations/mercadolivre/orders'
+import { reconcileNotifiedItem } from './listingsReconcile.service'
 import {
   ChannelOrderError,
   processMercadoLivreOrder,
@@ -36,7 +37,7 @@ export interface InboundRepo {
 }
 
 /** Tópicos processados na Fase 3 (configurar SOMENTE estes no app do DevCenter). */
-export const MERCADOLIVRE_HANDLED_TOPICS = new Set(['orders_v2', 'shipments'])
+export const MERCADOLIVRE_HANDLED_TOPICS = new Set(['orders_v2', 'shipments', 'items'])
 
 export const INBOUND_BACKOFF_MINUTES = [1, 5, 15, 60, 180]
 export const INBOUND_MAX_ATTEMPTS = 6
@@ -117,6 +118,7 @@ export interface InboundWorkerDeps {
   orders?: ChannelOrdersDeps
   processOrder?: typeof processMercadoLivreOrder
   processShipment?: typeof processMercadoLivreShipment
+  processItem?: typeof reconcileNotifiedItem
   now?: () => number
   staleSeconds?: number
 }
@@ -137,6 +139,7 @@ export async function processInboundEvents(workerId: string, limit = 10, deps: I
   const repo = deps.repo ?? createSupabaseInboundRepo()
   const processOrder = deps.processOrder ?? processMercadoLivreOrder
   const processShipment = deps.processShipment ?? processMercadoLivreShipment
+  const processItem = deps.processItem ?? reconcileNotifiedItem
   const now = deps.now ?? Date.now
   const events = await repo.claim('mercadolivre', limit, workerId, deps.staleSeconds ?? 300)
   const out: ProcessInboundResult = { claimed: events.length, processed: 0, failed: 0, dead: 0, stockMayHaveChanged: false, outcomes: [] }
@@ -147,6 +150,7 @@ export async function processInboundEvents(workerId: string, limit = 10, deps: I
       let res: ProcessOrderResult | null = null
       if (target?.kind === 'order') res = await processOrder(ev.company_id, ev.integration_id, target.id, deps.orders)
       else if (target?.kind === 'shipment') res = await processShipment(ev.company_id, ev.integration_id, target.id, deps.orders)
+      else if (target?.kind === 'item') await processItem(ev.company_id, ev.integration_id, target.id)
       await repo.finish(ev.id, workerId, 'processed')
       out.processed++
       if (res && (res.action === 'imported' || res.action === 'cancelled')) out.stockMayHaveChanged = true

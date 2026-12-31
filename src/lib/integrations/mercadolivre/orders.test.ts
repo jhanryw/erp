@@ -111,7 +111,8 @@ describe('regras', () => {
     expect(parseNotificationResource('orders_v2', '/orders/2000001')).toEqual({ kind: 'order', id: '2000001' })
     expect(parseNotificationResource('shipments', '/shipments/44001')).toEqual({ kind: 'shipment', id: '44001' })
     expect(parseNotificationResource('orders_v2', '/orders/../x')).toBeNull()
-    expect(parseNotificationResource('items', '/items/MLB1')).toBeNull()
+    expect(parseNotificationResource('items', '/items/MLB1')).toEqual({ kind: 'item', id: 'MLB1' })
+    expect(parseNotificationResource('items', '/items/../x')).toBeNull()
   })
 })
 
