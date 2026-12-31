@@ -31,6 +31,7 @@ export type AuditResource =
   | 'supplier' | 'customer'
   | 'marketing_cost' | 'cashback_config'
   | 'shipping_config'
+  | 'meta_capi'
   | 'monthly_sales_goals'
   | 'cash_session' | 'cash_movement'
   | 'media' | 'media_usage'
